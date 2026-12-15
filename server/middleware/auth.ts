@@ -3,8 +3,9 @@ import { createError, getCookie } from "h3";
 export default defineEventHandler((event) => {
   const path = event.path || event.node.req.url || "";
 
-  // Skip auth endpoints and login page
-  if (path.startsWith("/api/auth/") || path === "/login")
+  // Skip auth endpoints, login page, and the no-auth UA echo used for
+  // debugging Bluefy/Web Bluetooth support from the device itself.
+  if (path.startsWith("/api/auth/") || path === "/login" || path === "/api/echo")
     return;
 
   const config = useRuntimeConfig();

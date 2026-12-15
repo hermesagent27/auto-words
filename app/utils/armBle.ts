@@ -138,21 +138,24 @@ export function createArmBle(callbacks: ArmBleCallbacks = {}) {
       return true;
     setStatus("connecting");
     try {
-      if (!device) {
+      let targetDevice = device;
+      if (!targetDevice) {
         // NOTE: Some HM-10 clones advertise their name but don't include the
         // FFE0 service UUID in the advertisement packet, so requestDevice with
         // a services filter never sees them. acceptAllDevices forces the picker
         // to show every nearby BLE device; we still filter to ARM_SERVICE_UUID
         // after connecting. TODO: Revert to filtered scan once the HM-10 is
         // AT-configured to advertise FFE0 in its broadcast packet.
-        device = await navigator.bluetooth.requestDevice({
+        const nav = navigator as Navigator & { bluetooth: Bluetooth };
+        targetDevice = await nav.bluetooth.requestDevice({
           acceptAllDevices: true,
           optionalServices: [ARM_SERVICE_UUID],
         });
-        device.addEventListener("gattserverdisconnected", onDisconnect);
+        targetDevice.addEventListener("gattserverdisconnected", onDisconnect);
+        device = targetDevice;
       }
       const server = await withTimeout(
-        device.gatt!.connect(),
+        targetDevice.gatt!.connect(),
         10000,
         "Timed out connecting to the arm",
       );

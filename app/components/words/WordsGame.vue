@@ -756,6 +756,8 @@ onMounted(async () => {
   warmupOcr();
   scanCanvas = document.createElement("canvas");
   armBleSupported.value = arm.isSupported();
+  if (armBleSupported.value)
+    armStatus.value = "disconnected";
   // Migrate from the legacy single-purpose suggestion cookie.
   if (document.cookie.includes("words-suggestion-mode="))
     document.cookie = "words-suggestion-mode=; path=/; max-age=0";
