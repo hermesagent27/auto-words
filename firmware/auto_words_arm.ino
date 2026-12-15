@@ -115,6 +115,14 @@ static const uint32_t USB_BAUD = 115200;
 static const uint16_t BEEP_FREQ_HZ = 2000;
 static const uint16_t BEEP_MS      = 120;
 
+// Jog "kick": a 1-degree step is ~10 us of pulse width, which is inside the
+// deadband / static friction of these servos, so single-degree jogs often
+// don't move until later moves stack up. Each jog briefly overshoots past the
+// target in the jog direction, then settles on the exact angle. Tune or set
+// JOG_KICK_US to 0 to disable.
+static const uint8_t  JOG_KICK_US = 25;
+static const uint16_t JOG_KICK_MS = 50;
+
 // Button debounce.
 static const uint16_t BTN_DEBOUNCE_MS = 50;
 
@@ -187,11 +195,35 @@ void writeServo(uint8_t idx, uint8_t deg) {
   servos[idx].write(deg);
 }
 
+uint16_t degToUs(uint8_t deg) {
+  return 544 + (uint32_t)deg * (2400 - 544) / 180;
+}
+
+void jogServoTo(uint8_t idx, uint8_t deg, int8_t dir) {
+  uint16_t us = degToUs(deg);
+  if (JOG_KICK_US && dir) {
+    servos[idx].writeMicroseconds(us + (dir > 0 ? JOG_KICK_US : -(int16_t)JOG_KICK_US));
+    delay(JOG_KICK_MS);
+  }
+  servos[idx].writeMicroseconds(us);
+}
+
 void writePose(const uint8_t* pose) {
   for (uint8_t i = 0; i < SERVO_COUNT; i++) {
     currentPose[i] = pose[i];
     writeServo(i, pose[i]);
   }
+}
+
+// Packets that arrive while the arm is mid-move can't be serviced (moves block)
+// and the 64-byte UART buffer overflows, silently dropping bytes. The parser
+// then mis-frames the stream and treats payload bytes (cell indices, jog
+// deltas) as opcodes, firing random JOG/GOTO/SAVE commands. Drop everything
+// received during a move instead; the app gets DONE when the arm is ready.
+extern uint8_t bufLen;
+void discardIncoming() {
+  while (Serial.available()) Serial.read();
+  bufLen = 0;
 }
 
 void moveToPose(const uint8_t* pose) {
@@ -207,6 +239,7 @@ void moveToPose(const uint8_t* pose) {
       writeServo(i, currentPose[i]);
     }
     delay(MOVE_STEP_MS);
+    discardIncoming();
     if (settled) break;
   }
 }
@@ -352,6 +385,13 @@ void handleByte(uint8_t b) {
     return;
   }
 
+  // Reject malformed payloads outright rather than acting on garbage.
+  if (type == PKT_SAVE) {
+    bool ok = buf[1] <= REST_SLOT;
+    for (uint8_t s = 0; s < SERVO_COUNT; s++) ok = ok && buf[2 + s] <= 180;
+    if (!ok) { bufLen = 0; return; }
+  }
+
   switch (type) {
     case PKT_WORD: playWord(buf + 2, buf[1]); break;
     case PKT_REST: goToRest(); notifyDone(); break;
@@ -363,7 +403,7 @@ void handleByte(uint8_t b) {
         if (next < 0) next = 0;
         if (next > 180) next = 180;
         currentPose[servo] = (uint8_t)next;
-        writeServo(servo, currentPose[servo]);
+        jogServoTo(servo, currentPose[servo], delta > 0 ? 1 : (delta < 0 ? -1 : 0));
       }
       break;
     }
