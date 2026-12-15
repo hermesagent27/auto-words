@@ -64,6 +64,22 @@ Other shield resources the firmware uses:
 | Red rest-lock button | D8 (INPUT_PULLUP, active-low)      |
 | Buzzer (boot beep)   | D11                                |
 
+Knob map (stock firmware only — the auto-words firmware ignores the knobs):
+
+| Knob (Pot) | Analog pin | Arm joint | Shield channel |
+| ---------- | ---------- | --------- | -------------- |
+| 1          | A0         | Gripper   | ch1            |
+| 2          | A1         | Wrist     | ch2            |
+| 3          | A2         | Elbow     | ch3            |
+| 4          | A3         | Shoulder  | ch4            |
+| 5          | A4         | Base      | ch5            |
+| 6          | A5         | aux       | ch6            |
+
+Knobs 4 and 5 share A4/A5 with the Uno's I²C SDA/SCL lines, so attaching any I²C peripheral to
+the shield fights those two knobs. Knob direction per joint depends on servo mounting orientation
+and is not normalized. While the app is connected, do NOT drive the arm with the knobs: the
+firmware cannot see those moves, so app jogs would be relative to stale angles.
+
 Shield resources present but unused: aux servo ch6 (D2), yellow button (D9), smart LED (D13),
 the six knobs (A0–A5).
 
