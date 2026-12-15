@@ -86,10 +86,13 @@ const arm = createArmBle({
   },
   onRestLock: (locked) => {
     armRestLocked.value = locked;
-    if (locked)
+    if (locked) {
+      stopJogHold();
       armError.value = "Rest lock is ON (red button on the arm). Press it again to re-enable commands.";
-    else
+    }
+    else {
       armError.value = null;
+    }
   },
   onPose: (pose) => {
     calibLivePose.value = pose;
@@ -167,15 +170,61 @@ async function armRest() {
   }
 }
 
-async function jogServo(servo: number, delta: number) {
+// Press-and-hold jogging: first jog fires on pointerdown, repeats while held
+// (initial delay then fixed interval), and stops on release/leave/cancel.
+// Repeat ticks skip their own POSE read so a hold doesn't stack BLE round-trips;
+// one readPose on release refreshes the readout.
+const JOG_HOLD_DELAY_MS = 350;
+const JOG_REPEAT_MS = 150;
+
+let jogDelayTimer: ReturnType<typeof setTimeout> | null = null;
+let jogRepeatTimer: ReturnType<typeof setInterval> | null = null;
+
+async function jogServo(servo: number, delta: number, quiet = false) {
   try {
-    await arm.send.jog(servo, delta);
-    // Keep the live readout fresh without a separate read command.
+    await arm.send.jog(servo, delta, quiet);
+  }
+  catch (error: unknown) {
+    armError.value = error instanceof Error ? error.message : String(error);
+  }
+}
+
+async function refreshPose() {
+  try {
     await arm.send.readPose();
   }
   catch (error: unknown) {
     armError.value = error instanceof Error ? error.message : String(error);
   }
+}
+
+function startJogHold(servo: number, delta: number) {
+  if (!armConnected.value || armRestLocked.value || servo === GRIPPER_INDEX)
+    return;
+  stopJogHold();
+  void jogServo(servo, delta);
+  jogDelayTimer = setTimeout(() => {
+    jogDelayTimer = null;
+    jogRepeatTimer = setInterval(() => {
+      void jogServo(servo, delta, true);
+    }, JOG_REPEAT_MS);
+  }, JOG_HOLD_DELAY_MS);
+}
+
+function stopJogHold() {
+  if (jogDelayTimer !== null)
+    clearTimeout(jogDelayTimer);
+  jogDelayTimer = null;
+  if (jogRepeatTimer !== null)
+    clearInterval(jogRepeatTimer);
+  jogRepeatTimer = null;
+}
+
+function endJogHold() {
+  const wasHolding = jogDelayTimer !== null || jogRepeatTimer !== null;
+  stopJogHold();
+  if (wasHolding && armConnected.value && !armRestLocked.value)
+    void arm.send.readPose(true);
 }
 
 async function testGoToCell() {
@@ -826,6 +875,7 @@ function toggleCamera() {
 
 onUnmounted(() => {
   stopPlayback();
+  stopJogHold();
   document.removeEventListener("visibilitychange", visibilityChanged);
   stopScanning();
   stopCamera();
@@ -1017,7 +1067,7 @@ const cellCount = CELL_COUNT;
             <div class="mt-1 flex items-center gap-2">
               <button
                 class="btn btn-primary btn-sm"
-                :disabled="!armConnected || !frozen || armSending"
+                :disabled="!armConnected || armRestLocked || !frozen || armSending"
                 @click="sendWordsToArm"
               >
                 <span v-if="armSending" class="loading loading-spinner loading-xs" />
@@ -1100,16 +1150,24 @@ const cellCount = CELL_COUNT;
             <div v-for="(name, servo) in servoNames" :key="servo" class="flex items-center gap-2">
               <span class="w-16 shrink-0 text-xs">{{ name }}</span>
               <button
-                class="btn btn-xs"
-                :disabled="!armConnected || servo === gripperIndex"
-                @click="jogServo(servo, -jogSize)"
+                class="btn btn-xs select-none [touch-action:none]"
+                :disabled="!armConnected || armRestLocked || servo === gripperIndex"
+                @pointerdown="startJogHold(servo, -jogSize)"
+                @pointerup="endJogHold"
+                @pointerleave="endJogHold"
+                @pointercancel="endJogHold"
+                @contextmenu.prevent
               >
                 −
               </button>
               <button
-                class="btn btn-xs"
-                :disabled="!armConnected || servo === gripperIndex"
-                @click="jogServo(servo, jogSize)"
+                class="btn btn-xs select-none [touch-action:none]"
+                :disabled="!armConnected || armRestLocked || servo === gripperIndex"
+                @pointerdown="startJogHold(servo, jogSize)"
+                @pointerup="endJogHold"
+                @pointerleave="endJogHold"
+                @pointercancel="endJogHold"
+                @contextmenu.prevent
               >
                 +
               </button>
@@ -1121,32 +1179,35 @@ const cellCount = CELL_COUNT;
               <button
                 class="btn btn-sm"
                 :disabled="!armConnected"
-                @click="arm.send.readPose"
+                @click="refreshPose"
               >
                 Capture current pose
               </button>
               <button
                 class="btn btn-sm btn-primary"
-                :disabled="!armConnected || !calibCapturedPose"
+                :disabled="!armConnected || armRestLocked || !calibCapturedPose"
                 @click="saveCellPose"
               >
                 Save cell {{ calibrateCell }}
               </button>
               <button
                 class="btn btn-sm"
-                :disabled="!armConnected"
+                :disabled="!armConnected || armRestLocked"
                 @click="testGoToCell"
               >
                 Go to cell {{ calibrateCell }}
               </button>
               <button
                 class="btn btn-sm btn-ghost"
-                :disabled="!armConnected"
+                :disabled="!armConnected || armRestLocked"
                 @click="armRest"
               >
                 Rest arm
               </button>
             </div>
+            <p v-if="armRestLocked" class="text-xs text-warning">
+              Rest-locked by the red button on the arm. Jog, Go to cell, Save, and Rest are disabled until you press it again.
+            </p>
             <p v-if="calibCapturedPose" class="font-mono text-xs">
               Captured: {{ calibCapturedPose.join(', ') }}
             </p>

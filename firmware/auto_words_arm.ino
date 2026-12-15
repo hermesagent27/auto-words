@@ -165,6 +165,15 @@ unsigned long btnLastChangeMs = 0;
   #define DBG_PRINTLN(x)
 #endif
 
+// Notify pacing: at 9600 baud a byte costs ~1 ms and the HM-10 clones have a
+// tiny TX buffer. Back-to-back notifies (16-entry LIST, or JOG+POSE cycles
+// during press-and-hold jogging) can overflow it and silently drop bytes, so
+// every notify space-waits long enough for the previous message to drain.
+// This also paces the old WORD path's notifyDone, which is harmless.
+static const uint16_t NOTIFY_PACE_MS = 40;
+
+unsigned long lastNotifyMs = 0;
+
 // ---------------------------------------------------------------------------
 
 void writeServo(uint8_t idx, uint8_t deg) {
@@ -196,7 +205,12 @@ void moveToPose(const uint8_t* pose, uint16_t settleMs = MOVE_STEP_MS * 15) {
 }
 
 void notifyBytes(const uint8_t* bytes, uint8_t len) {
+  unsigned long now = millis();
+  unsigned long since = now - lastNotifyMs;  // wrap-safe by unsigned math
+  if (since < NOTIFY_PACE_MS)
+    delay(NOTIFY_PACE_MS - since);
   Serial.write(bytes, len);  // BLE module is on hardware Serial.
+  lastNotifyMs = millis();
 }
 
 void notifyDone() {

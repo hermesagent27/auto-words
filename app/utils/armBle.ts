@@ -186,7 +186,7 @@ export function createArmBle(callbacks: ArmBleCallbacks = {}) {
     }
   }
 
-  async function write(bytes: number[]): Promise<void> {
+  async function write(bytes: number[], quiet = false): Promise<void> {
     if (!(await ensureConnected()))
       throw new Error("Arm is not connected");
     try {
@@ -196,6 +196,8 @@ export function createArmBle(callbacks: ArmBleCallbacks = {}) {
       // A dropped link shows up here when the disconnect event lagged.
       if (device && !device.gatt?.connected)
         onDisconnect();
+      if (quiet)
+        return; // hold-repeat ticks: a dropped packet must not spam the UI
       throw error;
     }
   }
@@ -213,8 +215,8 @@ export function createArmBle(callbacks: ArmBleCallbacks = {}) {
   const send = {
     word: (indices: number[]) => write([PACKET.WORD, indices.length, ...indices]),
     rest: () => write([PACKET.REST]),
-    jog: (servo: number, delta: number) => write([PACKET.JOG, servo, delta & 0xFF]),
-    readPose: () => write([PACKET.POSE]),
+    jog: (servo: number, delta: number, quiet = false) => write([PACKET.JOG, servo, delta & 0xFF], quiet),
+    readPose: (quiet = false) => write([PACKET.POSE], quiet),
     goToPose: (cell: number) => write([PACKET.GOTO, cell]),
     savePose: (cell: number, pose: number[]) => write([PACKET.SAVE, cell, ...pose.slice(0, SERVO_COUNT)]),
     listPoses: () => write([PACKET.LIST]),

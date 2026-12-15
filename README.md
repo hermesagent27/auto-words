@@ -102,6 +102,13 @@ bring-up is done from the app itself: connect over BLE, open the Calibrate panel
 pick a cell, jog the arm on-screen, Capture, Save. Saved poses override the factory defaults in
 `firmware/auto_words_arm.ino`.
 
+Jogging is press-and-hold: hold −/+ to repeat the jog step (350 ms hold delay, 150 ms repeat),
+with one pose read on release. While the red-button rest-lock is latched on the arm, the app
+disables every motion button (jog, Go to cell, Save, Rest, Send words) and shows the lock,
+because the firmware silently drops those packets in that state. On the firmware side, all BLE
+notifies are paced ~40 ms apart so a hold-repeat jog stream or a 16-entry LIST cannot overflow
+the HM-10's UART TX buffer.
+
 The legacy USB serial calibration path (`CAL` / `POSE` / `SAVE <cell>` / `LIST` / `END`, 115200
 baud) still exists in the sketch behind `USB_DEBUG`, but it is only usable while the BLE module
 is unplugged, because both share the same UART pins (see Design choices above).
