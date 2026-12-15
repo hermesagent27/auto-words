@@ -70,6 +70,7 @@ const jogSize = ref(1);
 const calibLivePose = ref<number[] | null>(null);
 const calibCapturedPose = ref<number[] | null>(null);
 const calibSavedPoses = ref<Record<number, number[]>>({});
+let capturePosePending = false;
 
 function currentCellIndices(word: ScoredWord, previous: ScoredWord[]): number[] {
   return predictPathPosition(word.path, previous.map(p => p.path))
@@ -95,9 +96,15 @@ const arm = createArmBle({
     }
   },
   onPose: (pose) => {
+    // Live readout always tracks the arm. The Captured row only updates on an
+    // explicit "Capture current pose" tap (see capturePose()); auto-overwriting
+    // it on every POSE notify fought the user mid-jog and clobbered unsaved
+    // poses back to the current values.
     calibLivePose.value = pose;
-    if (calibrateOpen.value)
+    if (capturePosePending) {
+      capturePosePending = false;
       calibCapturedPose.value = [...pose];
+    }
   },
   onPoseEntry: (cell, pose) => {
     calibSavedPoses.value = { ...calibSavedPoses.value, [cell]: pose };
@@ -189,11 +196,16 @@ async function jogServo(servo: number, delta: number, quiet = false) {
   }
 }
 
-async function refreshPose() {
+async function capturePose() {
+  // Ask for the current pose and capture it into the Captured row when the
+  // POSE notify lands (onPose checks the pending flag). This is the ONLY
+  // place Captured updates, so it can't be clobbered by hold-release reads.
+  capturePosePending = true;
   try {
     await arm.send.readPose();
   }
   catch (error: unknown) {
+    capturePosePending = false;
     armError.value = error instanceof Error ? error.message : String(error);
   }
 }
@@ -1179,7 +1191,7 @@ const cellCount = CELL_COUNT;
               <button
                 class="btn btn-sm"
                 :disabled="!armConnected"
-                @click="refreshPose"
+                @click="capturePose"
               >
                 Capture current pose
               </button>
