@@ -131,6 +131,9 @@ is unplugged, because both share the same UART pins (see Design choices above).
 
 ## BLE protocol
 
+The HM-10 bridge hands each BLE write to the Atmega as a plain UART byte stream, so the firmware
+reassembles packets byte-by-byte by opcode length (200 ms inter-byte timeout to resync).
+
 Service `0000FFE0-0000-1000-8000-00805F9B34FB`, characteristic
 `0000FFE1-0000-1000-8000-00805F9B34FB` (HM-10 class module UART on the board).
 
