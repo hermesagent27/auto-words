@@ -16,8 +16,13 @@
  *
  * Arm -> app (notifications), each starts with 0xAA then a type byte:
  *   [0xAA][0x01]          DONE  firmware finished the queued move
+ *   [0xAA][0x02][locked]  REST LOCK  red-button rest latch (locked: 1, unlocked: 0)
  *   [0xAA][0x04][s0..s4]  POSE  current commanded servo angles
  *   [0xAA][0x06][cell][s0..s4] POSE entry for one cell (16 of these per LIST)
+ *
+ * While the red-button REST LOCK is latched on the arm, the firmware ignores
+ * all motion/calibration packets (WORD, REST, JOG, GOTO, SAVE); POSE and LIST
+ * still answer. The lock state arrives here via the REST LOCK notification.
  */
 
 export const ARM_SERVICE_UUID = "0000ffe0-0000-1000-8000-00805f9b34fb";
@@ -36,6 +41,7 @@ export const PACKET = {
 export const NOTIFY_MAGIC = 0xAA;
 export const NOTIFY = {
   DONE: 0x01,
+  REST_LOCK: 0x02,
   POSE: 0x04,
   POSE_ENTRY: 0x06,
 } as const;
@@ -48,6 +54,8 @@ export type ArmStatus = "unsupported" | "disconnected" | "connecting" | "connect
 export type ArmBleCallbacks = {
   onStatus?: (status: ArmStatus) => void;
   onDone?: () => void;
+  /** Red-button physical rest latch on the arm: true = motion commands locked out. */
+  onRestLock?: (locked: boolean) => void;
   /** Current live servo angles, after a POSE request. */
   onPose?: (pose: number[]) => void;
   /** One saved cell pose, after a LIST request. */
@@ -100,6 +108,10 @@ export function createArmBle(callbacks: ArmBleCallbacks = {}) {
     const type = value.getUint8(1);
     if (type === NOTIFY.DONE) {
       callbacks.onDone?.();
+      return;
+    }
+    if (type === NOTIFY.REST_LOCK && value.byteLength >= 3) {
+      callbacks.onRestLock?.(value.getUint8(2) !== 0);
       return;
     }
     if (type === NOTIFY.POSE && value.byteLength >= 2 + SERVO_COUNT) {

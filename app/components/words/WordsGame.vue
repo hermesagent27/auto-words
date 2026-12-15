@@ -56,6 +56,9 @@ let scanContext: CanvasRenderingContext2D | null = null;
 
 const armStatus = ref<string>("unsupported");
 const armError = ref<string | null>(null);
+// True while the arm's physical red-button rest lock is latched. Firmware
+// drops motion packets in this state, so the UI must surface it.
+const armRestLocked = ref(false);
 const armSendQueue: number[][] = [];
 let armSending = false;
 let armDoneTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -80,6 +83,13 @@ const arm = createArmBle({
       clearTimeout(armDoneTimeout);
     armDoneTimeout = null;
     void armSendNext();
+  },
+  onRestLock: (locked) => {
+    armRestLocked.value = locked;
+    if (locked)
+      armError.value = "Rest lock is ON (red button on the arm). Press it again to re-enable commands.";
+    else
+      armError.value = null;
   },
   onPose: (pose) => {
     calibLivePose.value = pose;
@@ -120,6 +130,8 @@ async function armSendNext(): Promise<void> {
 const armConnected = computed(() => armStatus.value === "connected");
 
 const armStatusLabel = computed(() => {
+  if (armRestLocked.value && armStatus.value === "connected")
+    return "Arm rest-locked (red button)";
   switch (armStatus.value) {
     case "connected": return "Arm connected";
     case "connecting": return "Connecting to arm…";
@@ -129,6 +141,8 @@ const armStatusLabel = computed(() => {
 });
 
 const armStatusClass = computed(() => {
+  if (armRestLocked.value && armStatus.value === "connected")
+    return "badge-error";
   switch (armStatus.value) {
     case "connected": return "badge-success";
     case "connecting": return "badge-warning";
@@ -194,6 +208,10 @@ async function saveCellPose() {
 function sendWordsToArm() {
   if (!armConnected.value || !frozen.value || !selectedWords.value.length || armSending)
     return;
+  if (armRestLocked.value) {
+    armError.value = "Rest lock is ON (red button on the arm). Press it again to re-enable commands.";
+    return;
+  }
   armError.value = null;
   stopPlayback();
   armSendQueue.push(...selectedWords.value.map((word, index) =>
