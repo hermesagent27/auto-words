@@ -227,4 +227,3 @@ test("overlay projection follows perspective rather than bilinear interpolation"
   assert.ok(Math.abs(center.x - 50) < 1e-8);
   assert.ok(Math.abs(center.y - 62.5) < 1e-8);
 });
-
