@@ -29,6 +29,11 @@
  * attached — both live on the same UART, so the debug port is disabled by
  * default (see USB_DEBUG below).
  *
+ * TODO(bluetooth): The companion web app currently uses acceptAllDevices to
+ * work around this HM-10 clone not advertising its FFE0 service UUID in the
+ * advertisement packet. Once the module is AT-configured to include FFE0 in
+ * its broadcast data, revert the app to a filtered scan for cleaner UX.
+ *
  * Red-button REST lock:
  *   Tap the red button -> arm drives to the rest pose and the command gate
  *   latches CLOSED: incoming BLE packets (except POSE status queries) are

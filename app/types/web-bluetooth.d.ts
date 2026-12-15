@@ -28,8 +28,14 @@ type BluetoothRemoteGATTCharacteristic = {
   addEventListener: ((type: "characteristicvaluechanged", listener: (event: Event) => void) => void) & ((type: string, listener: EventListenerOrEventListenerObject) => void);
 } & EventTarget;
 
+type BluetoothRequestDeviceOptions = {
+  filters?: Array<{ services: string[] }>;
+  acceptAllDevices?: boolean;
+  optionalServices?: string[];
+};
+
 type Bluetooth = {
-  requestDevice: (options: { filters: Array<{ services: string[] }> }) => Promise<BluetoothDevice>;
+  requestDevice: (options: BluetoothRequestDeviceOptions) => Promise<BluetoothDevice>;
 };
 
 type Navigator = {
