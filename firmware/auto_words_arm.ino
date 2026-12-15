@@ -226,21 +226,21 @@ void discardIncoming() {
   bufLen = 0;
 }
 
+// Moves ONE joint at a time. Driving all five servos together (rest pose from
+// a far-out cell is ~70 deg on several joints) pulls enough current to sag the
+// supply and brown-out/reset the Uno, after which the arm and app disagree
+// about the pose. Order: lift shoulder/elbow first, base last.
+static const uint8_t MOVE_ORDER[SERVO_COUNT] = { 1, 2, 3, 0, 4 };
+
 void moveToPose(const uint8_t* pose) {
-  // Joint-linear interpolation from currentPose to pose, one degree per tick.
-  while (true) {
-    bool settled = true;
-    for (uint8_t i = 0; i < SERVO_COUNT; i++) {
-      int16_t cur = currentPose[i];
-      int16_t tgt = pose[i];
-      if (cur == tgt) continue;
-      settled = false;
-      currentPose[i] = (uint8_t)(cur + (tgt > cur ? 1 : -1));
+  for (uint8_t k = 0; k < SERVO_COUNT; k++) {
+    uint8_t i = MOVE_ORDER[k];
+    while (currentPose[i] != pose[i]) {
+      currentPose[i] += (pose[i] > currentPose[i]) ? 1 : -1;
       writeServo(i, currentPose[i]);
+      delay(MOVE_STEP_MS);
+      discardIncoming();
     }
-    delay(MOVE_STEP_MS);
-    discardIncoming();
-    if (settled) break;
   }
 }
 
@@ -281,7 +281,7 @@ void notifyPoseEntry(uint8_t cell) {
 void loadPosesFromEeprom() {
   bool restSaved = EEPROM.read(EEPROM_REST_MAGIC_ADDR) == EEPROM_MAGIC;
   for (uint8_t s = 0; s < SERVO_COUNT; s++)
-    restPose[s] = restSaved ? EEPROM.read(EEPROM_REST_BASE + s) : REST_POSE_DEG[s];
+    restPose[s] = restSaved ? min<uint8_t>(EEPROM.read(EEPROM_REST_BASE + s), 180) : REST_POSE_DEG[s];
   if (EEPROM.read(EEPROM_MAGIC_ADDR) != EEPROM_MAGIC) {
     for (uint8_t c = 0; c < CELL_COUNT; c++)
       for (uint8_t s = 0; s < SERVO_COUNT; s++)
@@ -290,7 +290,7 @@ void loadPosesFromEeprom() {
   }
   for (uint8_t c = 0; c < CELL_COUNT; c++)
     for (uint8_t s = 0; s < SERVO_COUNT; s++)
-      cellPoses[c][s] = EEPROM.read(EEPROM_POSE_BASE + c * SERVO_COUNT + s);
+      cellPoses[c][s] = min<uint8_t>(EEPROM.read(EEPROM_POSE_BASE + c * SERVO_COUNT + s), 180);
 }
 
 void savePosesToEeprom() {
@@ -475,9 +475,10 @@ void setup() {
   }
   loadPosesFromEeprom();
 
-  // Gripper closed on the stylus, then park at rest.
-  writeServo(GRIPPER_INDEX, GRIPPER_CLOSED_DEG);
-  currentPose[GRIPPER_INDEX] = GRIPPER_CLOSED_DEG;
+  // Hold the gripper at the saved rest value (the calibrated "closed on the
+  // stylus" angle) so boot doesn't snap it open/shut, then park at rest.
+  currentPose[GRIPPER_INDEX] = restPose[GRIPPER_INDEX];
+  writeServo(GRIPPER_INDEX, currentPose[GRIPPER_INDEX]);
   goToRest();
   delay(REST_TIMEOUT_MS);
 
