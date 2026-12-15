@@ -122,6 +122,10 @@ static const uint16_t BTN_DEBOUNCE_MS = 50;
 static const uint8_t  EEPROM_MAGIC      = 0xA5;
 static const uint16_t EEPROM_MAGIC_ADDR = 0;
 static const uint16_t EEPROM_POSE_BASE  = 1;
+// Rest pose (5 bytes) follows the cell poses, with its own magic so EEPROMs
+// written by older firmware fall back to REST_POSE_DEG.
+static const uint16_t EEPROM_REST_BASE  = EEPROM_POSE_BASE + 16 * SERVO_COUNT;
+static const uint16_t EEPROM_REST_MAGIC_ADDR = EEPROM_REST_BASE + SERVO_COUNT;
 
 // ---------------------------------------------------------------------------
 
@@ -144,10 +148,13 @@ enum NotifyType : uint8_t {
 static const uint8_t NOTIFY_MAGIC = 0xAA;
 
 static const uint8_t CELL_COUNT = 16;
+// Calibration slot that addresses the rest pose in SAVE/GOTO/LIST.
+static const uint8_t REST_SLOT = CELL_COUNT;
 
 Servo servos[SERVO_COUNT];
 uint8_t currentPose[SERVO_COUNT];
 uint8_t cellPoses[CELL_COUNT][SERVO_COUNT];
+uint8_t restPose[SERVO_COUNT];
 
 // Hardware rest-lock state. When true, motion commands over BLE are dropped.
 bool restLocked = false;
@@ -231,13 +238,17 @@ void notifyPose() {
 
 void notifyPoseEntry(uint8_t cell) {
   uint8_t msg[3 + SERVO_COUNT] = { NOTIFY_MAGIC, NOTIFY_POSE_ENTRY, cell };
-  for (uint8_t i = 0; i < SERVO_COUNT; i++) msg[3 + i] = cellPoses[cell][i];
+  const uint8_t* pose = (cell == REST_SLOT) ? restPose : cellPoses[cell];
+  for (uint8_t i = 0; i < SERVO_COUNT; i++) msg[3 + i] = pose[i];
   notifyBytes(msg, sizeof(msg));
 }
 
 // ---------------------------------------------------------------------------
 
 void loadPosesFromEeprom() {
+  bool restSaved = EEPROM.read(EEPROM_REST_MAGIC_ADDR) == EEPROM_MAGIC;
+  for (uint8_t s = 0; s < SERVO_COUNT; s++)
+    restPose[s] = restSaved ? EEPROM.read(EEPROM_REST_BASE + s) : REST_POSE_DEG[s];
   if (EEPROM.read(EEPROM_MAGIC_ADDR) != EEPROM_MAGIC) {
     for (uint8_t c = 0; c < CELL_COUNT; c++)
       for (uint8_t s = 0; s < SERVO_COUNT; s++)
@@ -256,11 +267,18 @@ void savePosesToEeprom() {
       EEPROM.write(EEPROM_POSE_BASE + c * SERVO_COUNT + s, cellPoses[c][s]);
 }
 
+void saveRestToEeprom() {
+  for (uint8_t s = 0; s < SERVO_COUNT; s++)
+    EEPROM.write(EEPROM_REST_BASE + s, restPose[s]);
+  EEPROM.write(EEPROM_REST_MAGIC_ADDR, EEPROM_MAGIC);
+}
+
 void goToRest() {
-  moveToPose(REST_POSE_DEG);
+  moveToPose(restPose);
 }
 
 void goToCell(uint8_t cell) {
+  if (cell == REST_SLOT) { goToRest(); return; }
   if (cell >= CELL_COUNT) return;
   moveToPose(cellPoses[cell]);
 }
@@ -340,7 +358,7 @@ void handleByte(uint8_t b) {
     case PKT_JOG: {
       uint8_t servo = buf[1];
       int8_t delta = (int8_t)buf[2];
-      if (servo < SERVO_COUNT && servo != GRIPPER_INDEX) {
+      if (servo < SERVO_COUNT) {
         int16_t next = (int16_t)currentPose[servo] + delta;
         if (next < 0) next = 0;
         if (next > 180) next = 180;
@@ -353,7 +371,11 @@ void handleByte(uint8_t b) {
     case PKT_GOTO: goToCell(buf[1]); notifyDone(); break;
     case PKT_SAVE: {
       uint8_t cell = buf[1];
-      if (cell < CELL_COUNT) {
+      if (cell == REST_SLOT) {
+        for (uint8_t s = 0; s < SERVO_COUNT; s++) restPose[s] = buf[2 + s];
+        saveRestToEeprom();
+        notifyPoseEntry(cell);
+      } else if (cell < CELL_COUNT) {
         for (uint8_t s = 0; s < SERVO_COUNT; s++)
           cellPoses[cell][s] = buf[2 + s];
         savePosesToEeprom();
@@ -362,7 +384,7 @@ void handleByte(uint8_t b) {
       break;
     }
     case PKT_LIST:
-      for (uint8_t c = 0; c < CELL_COUNT; c++) notifyPoseEntry(c);
+      for (uint8_t c = 0; c <= REST_SLOT; c++) notifyPoseEntry(c);
       break;
   }
   bufLen = 0;
