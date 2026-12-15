@@ -9,9 +9,8 @@ import { createBoardConsensus, createWordChangeMonitor, currentConfirmedBoard, h
 import { predictPathPosition, suggestedWords } from "~/utils/solver";
 
 // Servo display labels; the atmega's servo indices 0..4 are base, shoulder,
-// elbow, wrist, and gripper (gripper index 4 stays closed around the stylus).
+// elbow, wrist, and gripper.
 const SERVO_NAMES = ["Base", "Shoulder", "Elbow", "Wrist", "Gripper"];
-const GRIPPER_INDEX = 4;
 
 const { trie, error: dictionaryError, load: loadWords, remove: removeWord } = useWordList();
 const { videoEl, canvasEl, ready: cameraReady, error: cameraError, start: startCamera, stop: stopCamera, captureFrame } = useCamera();
@@ -211,7 +210,7 @@ async function capturePose() {
 }
 
 function startJogHold(servo: number, delta: number) {
-  if (!armConnected.value || armRestLocked.value || servo === GRIPPER_INDEX)
+  if (!armConnected.value || armRestLocked.value)
     return;
   stopJogHold();
   void jogServo(servo, delta);
@@ -894,8 +893,9 @@ onUnmounted(() => {
 });
 
 const servoNames = SERVO_NAMES;
-const gripperIndex = GRIPPER_INDEX;
 const cellCount = CELL_COUNT;
+const calibrateLabel = computed(() =>
+  calibrateCell.value === cellCount ? "rest spot" : `cell ${calibrateCell.value}`);
 </script>
 
 <template>
@@ -1133,6 +1133,9 @@ const cellCount = CELL_COUNT;
                 <option v-for="i in cellCount" :key="i - 1" :value="(i - 1)">
                   {{ i - 1 }} (row {{ ((i - 1) >> 2) + 1 }}, col {{ ((i - 1) & 3) + 1 }})
                 </option>
+                <option :value="cellCount">
+                  Rest spot
+                </option>
               </select>
               <label class="text-xs">Jog step</label>
               <div class="join">
@@ -1163,7 +1166,7 @@ const cellCount = CELL_COUNT;
               <span class="w-16 shrink-0 text-xs">{{ name }}</span>
               <button
                 class="btn btn-xs select-none [touch-action:none]"
-                :disabled="!armConnected || armRestLocked || servo === gripperIndex"
+                :disabled="!armConnected || armRestLocked"
                 @pointerdown="startJogHold(servo, -jogSize)"
                 @pointerup="endJogHold"
                 @pointerleave="endJogHold"
@@ -1174,7 +1177,7 @@ const cellCount = CELL_COUNT;
               </button>
               <button
                 class="btn btn-xs select-none [touch-action:none]"
-                :disabled="!armConnected || armRestLocked || servo === gripperIndex"
+                :disabled="!armConnected || armRestLocked"
                 @pointerdown="startJogHold(servo, jogSize)"
                 @pointerup="endJogHold"
                 @pointerleave="endJogHold"
@@ -1200,14 +1203,14 @@ const cellCount = CELL_COUNT;
                 :disabled="!armConnected || armRestLocked || !calibCapturedPose"
                 @click="saveCellPose"
               >
-                Save cell {{ calibrateCell }}
+                Save {{ calibrateLabel }}
               </button>
               <button
                 class="btn btn-sm"
                 :disabled="!armConnected || armRestLocked"
                 @click="testGoToCell"
               >
-                Go to cell {{ calibrateCell }}
+                Go to {{ calibrateLabel }}
               </button>
               <button
                 class="btn btn-sm btn-ghost"
