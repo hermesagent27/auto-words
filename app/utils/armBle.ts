@@ -1,0 +1,211 @@
+/**
+ * Web Bluetooth client for the auto-words arm.
+ *
+ * Talks to the HM-10-class BLE-UART bridge on the arm's Atmega328 board.
+ * The app is the BLE central; the arm advertises one service with one
+ * read/write/notify characteristic carrying our packet protocol.
+ *
+ * Packet bytes (one packet per write, app -> arm):
+ *   [0x01][L][i0..iN]  WORD   play a word path, N+1 cell indices 0..15 row-major (N = L-1)
+ *   [0x02]             REST   move to rest pose
+ *   [0x03][servo][delta] JOG   jog one servo, delta is int8 degrees
+ *   [0x04]             POSE   request the current servo pose report
+ *   [0x05][cell]       GOTO   move to the saved pose for one cell (0..15)
+ *   [0x06][cell][s0..s4] SAVE  persist five servo angles for one cell (0..15)
+ *   [0x07]             LIST   request all 16 saved poses
+ *
+ * Arm -> app (notifications), each starts with 0xAA then a type byte:
+ *   [0xAA][0x01]          DONE  firmware finished the queued move
+ *   [0xAA][0x04][s0..s4]  POSE  current commanded servo angles
+ *   [0xAA][0x06][cell][s0..s4] POSE entry for one cell (16 of these per LIST)
+ */
+
+export const ARM_SERVICE_UUID = "0000ffe0-0000-1000-8000-00805f9b34fb";
+export const ARM_CHARACTERISTIC_UUID = "0000ffe1-0000-1000-8000-00805f9b34fb";
+
+export const PACKET = {
+  WORD: 0x01,
+  REST: 0x02,
+  JOG: 0x03,
+  POSE: 0x04,
+  GOTO: 0x05,
+  SAVE: 0x06,
+  LIST: 0x07,
+} as const;
+
+export const NOTIFY_MAGIC = 0xAA;
+export const NOTIFY = {
+  DONE: 0x01,
+  POSE: 0x04,
+  POSE_ENTRY: 0x06,
+} as const;
+
+export const SERVO_COUNT = 5;
+export const CELL_COUNT = 16;
+
+export type ArmStatus = "unsupported" | "disconnected" | "connecting" | "connected";
+
+export type ArmBleCallbacks = {
+  onStatus?: (status: ArmStatus) => void;
+  onDone?: () => void;
+  /** Current live servo angles, after a POSE request. */
+  onPose?: (pose: number[]) => void;
+  /** One saved cell pose, after a LIST request. */
+  onPoseEntry?: (cell: number, pose: number[]) => void;
+  onError?: (message: string) => void;
+};
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), ms);
+      }),
+    ]);
+  }
+  finally {
+    if (timer !== null)
+      clearTimeout(timer);
+  }
+}
+
+export function createArmBle(callbacks: ArmBleCallbacks = {}) {
+  let device: BluetoothDevice | null = null;
+  let characteristic: BluetoothRemoteGATTCharacteristic | null = null;
+  let status: ArmStatus = typeof navigator !== "undefined" && "bluetooth" in navigator
+    ? "disconnected"
+    : "unsupported";
+
+  function setStatus(next: ArmStatus) {
+    if (status === next)
+      return;
+    status = next;
+    callbacks.onStatus?.(next);
+  }
+
+  function onDisconnect() {
+    characteristic = null;
+    setStatus("disconnected");
+  }
+
+  function handleNotification(event: Event) {
+    const target = event.target as BluetoothRemoteGATTCharacteristic | null;
+    const value = target?.value;
+    if (!value || value.byteLength < 2)
+      return;
+    if (value.getUint8(0) !== NOTIFY_MAGIC)
+      return; // stock firmware chatter (e.g. "OK+..."), ignore
+    const type = value.getUint8(1);
+    if (type === NOTIFY.DONE) {
+      callbacks.onDone?.();
+      return;
+    }
+    if (type === NOTIFY.POSE && value.byteLength >= 2 + SERVO_COUNT) {
+      callbacks.onPose?.(Array.from({ length: SERVO_COUNT }, (_, i) => value.getUint8(2 + i)));
+      return;
+    }
+    if (type === NOTIFY.POSE_ENTRY && value.byteLength >= 3 + SERVO_COUNT) {
+      const cell = value.getUint8(2);
+      callbacks.onPoseEntry?.(cell, Array.from({ length: SERVO_COUNT }, (_, i) => value.getUint8(3 + i)));
+    }
+  }
+
+  function isSupported(): boolean {
+    return typeof navigator !== "undefined" && "bluetooth" in navigator;
+  }
+
+  async function ensureConnected(): Promise<boolean> {
+    if (!isSupported()) {
+      setStatus("unsupported");
+      callbacks.onError?.("Web Bluetooth is not available here. Open this page in Bluefy.");
+      return false;
+    }
+    if (characteristic && device?.gatt?.connected)
+      return true;
+    setStatus("connecting");
+    try {
+      if (!device) {
+        device = await navigator.bluetooth.requestDevice({
+          filters: [{ services: [ARM_SERVICE_UUID] }],
+        });
+        device.addEventListener("gattserverdisconnected", onDisconnect);
+      }
+      const server = await withTimeout(
+        device.gatt!.connect(),
+        10000,
+        "Timed out connecting to the arm",
+      );
+      const service = await withTimeout(
+        server.getPrimaryService(ARM_SERVICE_UUID),
+        10000,
+        "Arm BLE service not found — is the arm flashed with our firmware?",
+      );
+      characteristic = await withTimeout(
+        service.getCharacteristic(ARM_CHARACTERISTIC_UUID),
+        10000,
+        "Arm BLE characteristic not found",
+      );
+      await characteristic.startNotifications();
+      characteristic.addEventListener("characteristicvaluechanged", handleNotification);
+      setStatus("connected");
+      return true;
+    }
+    catch (error: unknown) {
+      characteristic = null;
+      setStatus("disconnected");
+      if (error instanceof Error && error.name === "NotFoundError") {
+        // User cancelled the chooser; not an error worth alarming about.
+        return false;
+      }
+      callbacks.onError?.(error instanceof Error ? error.message : String(error));
+      return false;
+    }
+  }
+
+  async function write(bytes: number[]): Promise<void> {
+    if (!(await ensureConnected()))
+      throw new Error("Arm is not connected");
+    try {
+      await characteristic!.writeValue(new Uint8Array(bytes));
+    }
+    catch (error: unknown) {
+      // A dropped link shows up here when the disconnect event lagged.
+      if (device && !device.gatt?.connected)
+        onDisconnect();
+      throw error;
+    }
+  }
+
+  async function connect(): Promise<void> {
+    await ensureConnected();
+  }
+
+  function disconnect(): void {
+    if (device && device.gatt?.connected)
+      device.gatt.disconnect();
+    onDisconnect();
+  }
+
+  const send = {
+    word: (indices: number[]) => write([PACKET.WORD, indices.length, ...indices]),
+    rest: () => write([PACKET.REST]),
+    jog: (servo: number, delta: number) => write([PACKET.JOG, servo, delta & 0xFF]),
+    readPose: () => write([PACKET.POSE]),
+    goToPose: (cell: number) => write([PACKET.GOTO, cell]),
+    savePose: (cell: number, pose: number[]) => write([PACKET.SAVE, cell, ...pose.slice(0, SERVO_COUNT)]),
+    listPoses: () => write([PACKET.LIST]),
+  };
+
+  return {
+    connect,
+    disconnect,
+    isSupported,
+    get connected() { return status === "connected"; },
+    get status() { return status; },
+    send,
+  };
+}
+
+export type ArmBle = ReturnType<typeof createArmBle>;
