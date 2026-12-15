@@ -70,6 +70,56 @@ const calibLivePose = ref<number[] | null>(null);
 const calibCapturedPose = ref<number[] | null>(null);
 const calibSavedPoses = ref<Record<number, number[]>>({});
 let capturePosePending = false;
+let posesLoaded = false;
+let posesSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let posesSyncInFlight = false;
+let posesSyncPending = false;
+
+async function loadPersistedArmPoses() {
+  if (posesLoaded)
+    return;
+  posesLoaded = true;
+  try {
+    const res = await $fetch<{ poses?: Record<number, number[]> }>("/api/arm/poses");
+    if (res?.poses && Object.keys(res.poses).length)
+      calibSavedPoses.value = { ...calibSavedPoses.value, ...res.poses };
+  }
+  catch {
+    // Offline/local mode is fine; the next firmware LIST will re-seed us.
+  }
+}
+
+function schedulePosesSync() {
+  if (!posesLoaded)
+    return;
+  if (posesSyncTimer !== null)
+    clearTimeout(posesSyncTimer);
+  posesSyncTimer = setTimeout(() => {
+    posesSyncTimer = null;
+    void syncArmPoses();
+  }, 1500);
+}
+
+async function syncArmPoses() {
+  if (posesSyncInFlight) {
+    posesSyncPending = true;
+    return;
+  }
+  posesSyncInFlight = true;
+  try {
+    await $fetch("/api/arm/poses", { method: "POST", body: { poses: calibSavedPoses.value } });
+  }
+  catch (error: unknown) {
+    armError.value = error instanceof Error ? error.message : String(error);
+  }
+  finally {
+    posesSyncInFlight = false;
+    if (posesSyncPending) {
+      posesSyncPending = false;
+      schedulePosesSync();
+    }
+  }
+}
 
 function currentCellIndices(word: ScoredWord, previous: ScoredWord[]): number[] {
   return predictPathPosition(word.path, previous.map(p => p.path))
@@ -107,6 +157,7 @@ const arm = createArmBle({
   },
   onPoseEntry: (cell, pose) => {
     calibSavedPoses.value = { ...calibSavedPoses.value, [cell]: pose };
+    schedulePosesSync();
   },
   onError: message => (armError.value = message),
 });
@@ -259,6 +310,7 @@ async function saveCellPose() {
   try {
     await arm.send.savePose(calibrateCell.value, pose);
     calibSavedPoses.value = { ...calibSavedPoses.value, [calibrateCell.value]: pose };
+    schedulePosesSync();
   }
   catch (error: unknown) {
     armError.value = error instanceof Error ? error.message : String(error);
@@ -818,6 +870,7 @@ onMounted(async () => {
   armBleSupported.value = arm.isSupported();
   if (armBleSupported.value)
     armStatus.value = "disconnected";
+  void loadPersistedArmPoses();
   // Migrate from the legacy single-purpose suggestion cookie.
   if (document.cookie.includes("words-suggestion-mode="))
     document.cookie = "words-suggestion-mode=; path=/; max-age=0";
