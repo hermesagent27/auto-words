@@ -187,7 +187,7 @@ void writePose(const uint8_t* pose) {
   }
 }
 
-void moveToPose(const uint8_t* pose, uint16_t settleMs = MOVE_STEP_MS * 15) {
+void moveToPose(const uint8_t* pose) {
   // Joint-linear interpolation from currentPose to pose, one degree per tick.
   while (true) {
     bool settled = true;
@@ -199,7 +199,7 @@ void moveToPose(const uint8_t* pose, uint16_t settleMs = MOVE_STEP_MS * 15) {
       currentPose[i] = (uint8_t)(cur + (tgt > cur ? 1 : -1));
       writeServo(i, currentPose[i]);
     }
-    delay(settleMs / 5);
+    delay(MOVE_STEP_MS);
     if (settled) break;
   }
 }
@@ -257,7 +257,7 @@ void savePosesToEeprom() {
 }
 
 void goToRest() {
-  moveToPose(REST_POSE_DEG, REST_TIMEOUT_MS);
+  moveToPose(REST_POSE_DEG);
 }
 
 void goToCell(uint8_t cell) {
@@ -284,33 +284,47 @@ void playWord(const uint8_t* cells, uint8_t count) {
 
 uint8_t buf[32];
 uint8_t bufLen = 0;
+unsigned long lastByteMs = 0;
 
-void handleByte(uint8_t b) {
-  // Packets arrive atomically over a short BLE write; accumulate and dispatch
-  // on minimum-length match per opcode.
-  buf[bufLen++] = b;
-  uint8_t type = buf[0];
-  bool ready = false;
-  switch (type) {
+// Max gap between bytes of one packet before the partial buffer is dropped.
+static const uint16_t PACKET_TIMEOUT_MS = 200;
+
+// Total packet length for the opcode in buf[0], or 0 if not yet known / invalid.
+uint8_t expectedPacketLen() {
+  switch (buf[0]) {
     case PKT_REST:
     case PKT_POSE:
-    case PKT_LIST:
-      ready = (bufLen >= 1);
-      break;
-    case PKT_JOG:  ready = (bufLen >= 3); break;
-    case PKT_GOTO: ready = (bufLen >= 2); break;
-    case PKT_SAVE: ready = (bufLen >= 2 + SERVO_COUNT); break;
+    case PKT_LIST: return 1;
+    case PKT_JOG:  return 3;
+    case PKT_GOTO: return 2;
+    case PKT_SAVE: return 2 + SERVO_COUNT;
     case PKT_WORD:
-      if (bufLen >= 2) {
-        uint8_t len = buf[1];
-        ready = (bufLen >= (uint8_t)(2 + len));
-      }
-      break;
-    default:
-      bufLen = 0;  // unknown opcode: resync
-      return;
+      if (bufLen < 2) return 0;
+      return (buf[1] > sizeof(buf) - 2) ? 0 : (uint8_t)(2 + buf[1]);
+    default: return 0;
   }
-  if (!ready) { bufLen = 0; return; }  // BLE writes are atomic; never partial.
+}
+
+void handleByte(uint8_t b) {
+  // The BLE module delivers a write as a byte stream on the UART, so packets
+  // arrive one byte at a time: accumulate until the opcode's full length.
+  unsigned long now = millis();
+  if (bufLen && now - lastByteMs > PACKET_TIMEOUT_MS) bufLen = 0;  // stale partial
+  lastByteMs = now;
+
+  if (bufLen >= sizeof(buf)) bufLen = 0;
+  buf[bufLen++] = b;
+  uint8_t type = buf[0];
+
+  uint8_t need = expectedPacketLen();
+  if (need == 0) {
+    // Unknown opcode or oversize WORD: drop. A WORD header still waiting for
+    // its length byte is the only case that keeps buffering.
+    if (type == PKT_WORD && bufLen < 2) return;
+    bufLen = 0;
+    return;
+  }
+  if (bufLen < need) return;
 
   // REST LOCK gate: while latched, only status queries are honored. Motion
   // and calibration commands are dropped so a stray web packet can't move the
