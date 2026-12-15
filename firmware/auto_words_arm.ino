@@ -281,7 +281,7 @@ void notifyPoseEntry(uint8_t cell) {
 void loadPosesFromEeprom() {
   bool restSaved = EEPROM.read(EEPROM_REST_MAGIC_ADDR) == EEPROM_MAGIC;
   for (uint8_t s = 0; s < SERVO_COUNT; s++)
-    restPose[s] = restSaved ? min<uint8_t>(EEPROM.read(EEPROM_REST_BASE + s), 180) : REST_POSE_DEG[s];
+    restPose[s] = restSaved ? min(EEPROM.read(EEPROM_REST_BASE + s), (uint8_t)180) : REST_POSE_DEG[s];
   if (EEPROM.read(EEPROM_MAGIC_ADDR) != EEPROM_MAGIC) {
     for (uint8_t c = 0; c < CELL_COUNT; c++)
       for (uint8_t s = 0; s < SERVO_COUNT; s++)
@@ -290,7 +290,7 @@ void loadPosesFromEeprom() {
   }
   for (uint8_t c = 0; c < CELL_COUNT; c++)
     for (uint8_t s = 0; s < SERVO_COUNT; s++)
-      cellPoses[c][s] = min<uint8_t>(EEPROM.read(EEPROM_POSE_BASE + c * SERVO_COUNT + s), 180);
+      cellPoses[c][s] = min(EEPROM.read(EEPROM_POSE_BASE + c * SERVO_COUNT + s), (uint8_t)180);
 }
 
 void savePosesToEeprom() {
