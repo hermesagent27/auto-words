@@ -25,21 +25,86 @@ For the shared Nuxt conventions (deployment, dictionary, auth), see the upstream
 [miniArm] taps/drags the word paths on the physical game phone
 ```
 
+## Hardware
+
+Verified hardware, against the actual board:
+
+- **MCU / main board:** Arduino Uno-ish clone with an Atmega328 (the arm's stock board).
+- **Servo shield:** "Uno 6CH Knob Shield V1.1" stacked on top. Exposes six hobby-servo channels
+  (S1..S6, 3-pin headers), two pushbuttons, a buzzer, a smart-LED socket, and six knobs on the
+  analog pins. This is the shield shipped with the miniArm starter kits; its I/O map below is
+  from the published kit listing, and the arm's channel assignments are confirmed from the
+  physical board.
+- **Arm servos (5):** plug into shield channels 1–5. Channel 6 (S6, D2) is unused aux.
+- **Bluetooth module:** soldered header on the shield's underside (`5V, GND, MCU_RX, MCU_TX`).
+  `MCU_RX`/`MCU_TX` are the Atmega328's hardware UART pins (D0 RX / D1 TX). The module is an
+  HM-10-class BLE-to-UART bridge, which is what Web Bluetooth in Bluefy can see.
+- **Red pushbutton** on the shield, wired to D8.
+- **Buzzer** on the shield, wired to D11.
+
+### Pin map (what the firmware uses)
+
+| Wire-protocol servo (app index) | Arm joint | Shield channel | Atmega328 pin |
+| ------------------------------- | --------- | -------------- | ------------- |
+| 0                               | Base      | ch5            | D3            |
+| 1                               | Shoulder  | ch4            | D4            |
+| 2                               | Elbow     | ch3            | D5            |
+| 3                               | Wrist     | ch2            | D6            |
+| 4                               | Gripper   | ch1            | D7            |
+
+The app's wire protocol uses servo indices 0–4 in base→gripper order; the firmware maps those
+onto the shield's D-pins in `SERVO_PINS`. The gripper is index 4 on the wire even though it is
+channel 1 on the shield.
+
+Other shield resources the firmware uses:
+
+| Function             | Pin                                |
+| -------------------- | ---------------------------------- |
+| BLE module TX/RX     | D0 / D1 (hardware UART, 9600 baud) |
+| Red rest-lock button | D8 (INPUT_PULLUP, active-low)      |
+| Buzzer (boot beep)   | D11                                |
+
+Shield resources present but unused: aux servo ch6 (D2), yellow button (D9), smart LED (D13),
+the six knobs (A0–A5).
+
+### Design choices baked into the firmware
+
+- **Plain PWM servos, not a serial bus.** The stock arm board on this kit runs each servo off a
+  plain `Servo`-library PWM pin, one per channel. There is no LewanSoul serial-servo bus to
+  bridge, so the firmware attaches five `Servo` objects and interpolates joint angles in
+  software.
+- **BLE on the hardware UART.** The Bluetooth module is physically wired to D0/D1, which is the
+  Atmega's only hardware UART, shared with the USB-to-serial chip. Consequences:
+  - BLE runs at 9600 baud (HM-10 default) on the `Serial` object.
+  - **Unplug the BLE module (or lift its TX) when flashing a sketch over USB**; both driving D0/D1
+    at once corrupts the upload.
+  - There is no live USB debug console while the BLE module is attached. The firmware's USB
+    `CAL/SAVE/LIST` console is compiled out by default (`USB_DEBUG 0`); flip it to `1` only with
+    the module unplugged, or use the in-app Calibrate panel instead (which works over BLE).
+- **16 saved cell poses, in EEPROM.** Each of the 16 board cells stores five servo angles.
+  Factory defaults are baked into the sketch as placeholders; the in-app Calibrate panel saves
+  real values to EEPROM where they survive power cycles and take precedence on boot.
+- **Gripper stays closed.** The stylus lives in the gripper. Lifting between words and cells is
+  done by the whole arm moving to a rest pose, never by opening the gripper.
+- **Physical rest-lock on the red button.** One press drives the arm to rest and latches a
+  hardware interlock: while latched, the firmware silently drops every motion packet (WORD,
+  REST, JOG, GOTO, SAVE) and the app shows the lock. A second press clears it. POSE and LIST
+  packets still answer while locked so the app can see the arm is alive. This is a hardware
+  kill-switch, deliberate and not a pause; a word in flight is aborted mid-path and the arm
+  returns to rest.
+- **Boot beep.** One short buzzer chirp at the end of `setup()` means the firmware is live and
+  the BLE module is broadcasting.
+
 ## Calibration
 
 The pose table that maps each of the 16 cells to servo angles lives in EEPROM on the arm. First
-bring-up uses the USB serial port at 115200 baud:
-
-- `CAL` — put the arm into limp calibration mode (servos relax so you can back-drive)
-- Jog the stylus onto the center of one cell on the physical game board
-- `POSE` — print the current servo angles
-- `SAVE <cell>` — persist the current pose to that cell (0..15)
-- `LIST` — dump all saved poses
-- `END` — exit calibration mode, servos hold
-
-From then on the app itself can recalibrate: open the Calibrate panel at the bottom, pick a cell,
-jog the arm on-screen, Capture, Save. Saved poses override the factory defaults in
+bring-up is done from the app itself: connect over BLE, open the Calibrate panel at the bottom,
+pick a cell, jog the arm on-screen, Capture, Save. Saved poses override the factory defaults in
 `firmware/auto_words_arm.ino`.
+
+The legacy USB serial calibration path (`CAL` / `POSE` / `SAVE <cell>` / `LIST` / `END`, 115200
+baud) still exists in the sketch behind `USB_DEBUG`, but it is only usable while the BLE module
+is unplugged, because both share the same UART pins (see Design choices above).
 
 ## BLE protocol
 
@@ -59,6 +124,7 @@ App -> arm:
 Arm -> app (notifications starting with 0xAA):
 
 - `[0xAA][0x01]` — done with the current move
+- `[0xAA][0x02][locked]` — rest-lock state changed (1 = red-button lock engaged, 0 = released)
 - `[0xAA][0x04][s0..s4]` — current pose
 - `[0xAA][0x06][cell][s0..s4]` — one saved pose
 
@@ -68,4 +134,5 @@ going to a rest pose, not by opening the gripper.
 ## Deploy
 
 Nuxt 4 + Vercel, same conventions as `words`. Required env: `APP_PASSWORD`, `GITHUB_TOKEN`,
-`GITHUB_REPO=hermesagent27/auto-words`. Custom domain `autowords.my-apps.space` via Namecheap CNAME.
+`GITHUB_REPO=hermesagent27/auto-words`. Custom domain `autowords.my-apps.space` via Namecheap
+CNAME.
