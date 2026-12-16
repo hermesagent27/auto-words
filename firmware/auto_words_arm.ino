@@ -254,10 +254,10 @@ void discardIncoming() {
 // one degree per tick on the biggest mover, same as the old naive all-at-once
 // path but without joints finishing at different times).
 void moveToPose(const uint8_t* pose) {
-  int8_t start[SERVO_COUNT];
+  uint8_t start[SERVO_COUNT];
   uint8_t maxDelta = 0;
   for (uint8_t i = 0; i < SERVO_COUNT; i++) {
-    start[i] = (int8_t)currentPose[i];
+    start[i] = currentPose[i];
     uint8_t d = (uint8_t)abs((int16_t)pose[i] - (int16_t)currentPose[i]);
     if (d > maxDelta) maxDelta = d;
   }
