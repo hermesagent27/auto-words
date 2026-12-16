@@ -244,21 +244,25 @@ void discardIncoming() {
   bufLen = 0;
 }
 
-// Moves ONE joint at a time. Driving all servos together (rest pose from a
-// far-out cell is ~70 deg on several joints) pulls enough current to sag the
-// supply and brown-out/reset the Uno, after which the arm and app disagree
-// about the pose. Order: lift shoulder/elbow first, base last.
-static const uint8_t MOVE_ORDER[SERVO_COUNT] = { 1, 2, 3, 0 };
-
+// Moves ALL joints together, one 1-degree step per tick. One-at-a-time
+// sequencing (the old MOVE_ORDER path) avoided the supply-sag brownout but
+// produced a stop-and-go swipe. Simultaneous 1-degree steps keep the rail
+// happy (no joint ever lurches more than a degree per tick, so inrush stays
+// bounded) while giving a smooth drag: on the longest rest-to-cell move the
+// worst case is the same total current spread over many ticks instead of one
+// instant, and most cell-to-cell word moves only drive 2 joints anyway.
 void moveToPose(const uint8_t* pose) {
-  for (uint8_t k = 0; k < SERVO_COUNT; k++) {
-    uint8_t i = MOVE_ORDER[k];
-    while (currentPose[i] != pose[i]) {
+  bool moving = true;
+  while (moving) {
+    moving = false;
+    for (uint8_t i = 0; i < SERVO_COUNT; i++) {
+      if (currentPose[i] == pose[i]) continue;
       currentPose[i] += (pose[i] > currentPose[i]) ? 1 : -1;
       writeServo(i, currentPose[i]);
-      delay(moveStepMs);
-      discardIncoming();
+      moving = true;
     }
+    delay(moveStepMs);
+    discardIncoming();
   }
 }
 
