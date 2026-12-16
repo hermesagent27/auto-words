@@ -244,22 +244,39 @@ void discardIncoming() {
   bufLen = 0;
 }
 
-// Moves ALL joints together, one 1-degree step per tick. One-at-a-time
-// sequencing (the old MOVE_ORDER path) avoided the supply-sag brownout but
-// produced a stop-and-go swipe. Simultaneous 1-degree steps keep the rail
-// happy (no joint ever lurches more than a degree per tick, so inrush stays
-// bounded) while giving a smooth drag: on the longest rest-to-cell move the
-// worst case is the same total current spread over many ticks instead of one
-// instant, and most cell-to-cell word moves only drive 2 joints anyway.
+// Coordinated move: every joint arrives at its target on the SAME tick, so a
+// 30-deg shoulder move and a 4-deg wrist move finish together instead of the
+// wrist parking early while the shoulder keeps swinging. Bresenham-style:
+// the joint with the largest delta drives the tick count (= maxDelta); every
+// other joint advances by round(delta * tick / maxDelta) each tick, which
+// spreads its steps evenly across the full move. Inrush stays bounded by the
+// 1-deg-per-tick cap on the dominant joint (the only inrush the rail sees is
+// one degree per tick on the biggest mover, same as the old naive all-at-once
+// path but without joints finishing at different times).
 void moveToPose(const uint8_t* pose) {
-  bool moving = true;
-  while (moving) {
-    moving = false;
+  int8_t start[SERVO_COUNT];
+  uint8_t maxDelta = 0;
+  for (uint8_t i = 0; i < SERVO_COUNT; i++) {
+    start[i] = (int8_t)currentPose[i];
+    uint8_t d = (uint8_t)abs((int16_t)pose[i] - (int16_t)currentPose[i]);
+    if (d > maxDelta) maxDelta = d;
+  }
+  if (!maxDelta) return;
+
+  // tick counters are 1-based so the final tick lands exactly on pose[].
+  for (uint8_t t = 1; t <= maxDelta; t++) {
     for (uint8_t i = 0; i < SERVO_COUNT; i++) {
-      if (currentPose[i] == pose[i]) continue;
-      currentPose[i] += (pose[i] > currentPose[i]) ? 1 : -1;
-      writeServo(i, currentPose[i]);
-      moving = true;
+      int16_t delta = (int16_t)pose[i] - (int16_t)start[i];
+      // (delta * t) / maxDelta, rounded toward zero is fine because we clamp
+      // the running currentPose within [start, pose] below.
+      int16_t stepped = (int16_t)((delta * (int16_t)t) / (int16_t)maxDelta);
+      int16_t next = (int16_t)start[i] + stepped;
+      if (delta > 0 && next > (int16_t)pose[i]) next = (int16_t)pose[i];
+      if (delta < 0 && next < (int16_t)pose[i]) next = (int16_t)pose[i];
+      if ((uint8_t)next != currentPose[i]) {
+        currentPose[i] = (uint8_t)next;
+        writeServo(i, currentPose[i]);
+      }
     }
     delay(moveStepMs);
     discardIncoming();
