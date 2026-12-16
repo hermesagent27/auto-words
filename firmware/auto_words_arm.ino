@@ -1,17 +1,22 @@
 /*
  * auto_words_arm.ino
  *
- * auto-words arm firmware for the LewanSoul miniArm (5-DOF) sitting on the
+ * auto-words arm firmware for the LewanSoul miniArm sitting on the
  * "Uno 6CH Knob Shield V1.1" stacked on the stock Atmega328 (Uno) board.
  *
  * The auto-words web app (opened in Bluefy on iOS) sends word paths over BLE
  * as cell indices 0..15 (row 0 col 0 = index 0). The onboard Bluetooth module
  * is wired to the hardware UART (D0/D1), so this sketch talks BLE on the
- * stock `Serial` and drives the five servos as plain PWM outputs via the
+ * stock `Serial` and drives the four servos as plain PWM outputs via the
  * Arduino Servo library — there is no serial servo bus on this shield.
  *
+ * STYLUS MOD: the gripper joint (formerly shield ch1/D7) is REMOVED from the
+ * arm. A stationary stylus tip is fixed to the wrist in its place, so there
+ * are only four servos and nothing ever opens or closes a claw. D7 gets no
+ * Servo object and the wire protocol carries four angles per pose.
+ *
  * Shield I/O map (published for the Uno 6CH Knob Shield V1.1):
- *   servo channel 1 (gripper)  -> D7
+ *   servo channel 1            -> D7   (vacated: was the gripper, removed)
  *   servo channel 2 (wrist)    -> D6
  *   servo channel 3 (elbow)    -> D5
  *   servo channel 4 (shoulder) -> D4
@@ -47,15 +52,16 @@
  *   [0x03][servo][delta] JOG  jog one servo by int8 degrees
  *   [0x04]             POSE   report the current commanded servo pose
  *   [0x05][cell]       GOTO   move to the saved pose for one cell (0..15)
- *   [0x06][cell][s0..s4] SAVE persist a five-servo pose for one cell
+ *   [0x06][cell][s0..s3] SAVE persist a four-servo pose for one cell
  *   [0x07]             LIST   report all 16 saved poses
- *   Servo index order on the wire: 0=base, 1=shoulder, 2=elbow, 3=wrist,
- *   4=gripper (the firmware maps these onto shield channels internally).
+ *   Servo index order on the wire: 0=base, 1=shoulder, 2=elbow, 3=wrist
+ *   (the firmware maps these onto shield channels internally; the gripper
+ *   index 4 from older firmware is gone with the gripper itself).
  *
  * Arm -> app (BLE notifications), each starts with 0xAA then a type byte:
  *   [0xAA][0x01]              DONE  finished the queued move
- *   [0xAA][0x04][s0..s4]      POSE  current commanded servo angles
- *   [0xAA][0x06][cell][s0..s4]      saved pose for one cell (16 per LIST)
+ *   [0xAA][0x04][s0..s3]      POSE  current commanded servo angles
+ *   [0xAA][0x06][cell][s0..s3]      saved pose for one cell (16 per LIST)
  *   [0xAA][0x02][locked]      REST LOCK state change (locked: 1, unlocked: 0)
  */
 
@@ -65,35 +71,31 @@
 // ---------------------------------------------------------------------------
 // Configuration - everything Tristan might tweak lives in this block.
 
-// Servo pins, in WIRE-PROTOCOL servo-index order (0=base .. 4=gripper).
-// Shield channels: base=ch5=D3, shoulder=ch4=D4, elbow=ch3=D5, wrist=ch2=D6,
-// gripper=ch1=D7.
-static const uint8_t SERVO_COUNT = 5;
-static const uint8_t SERVO_PINS[SERVO_COUNT] = { 3, 4, 5, 6, 7 };
+// Servo pins, in WIRE-PROTOCOL servo-index order (0=base .. 3=wrist).
+// Shield channels: base=ch5=D3, shoulder=ch4=D4, elbow=ch3=D5, wrist=ch2=D6.
+// Ch1 (D7) is vacated: the gripper servo it drove is off the arm, replaced by
+// a fixed stylus tip on the wrist. Nothing attaches to D7.
+static const uint8_t SERVO_COUNT = 4;
+static const uint8_t SERVO_PINS[SERVO_COUNT] = { 3, 4, 5, 6 };
 static const char* SERVO_NAMES[SERVO_COUNT] = {
-  "base", "shoulder", "elbow", "wrist", "gripper",
+  "base", "shoulder", "elbow", "wrist",
 };
 
 static const uint8_t PIN_BTN_REST = 8;   // red pushbutton (to GND, active low)
 static const uint8_t PIN_BUZZER   = 11;  // small buzzer
 
-// Gripper stays closed, holding the stylus. The "lift" between words and cells
-// is the whole-arm REST_POSE below, not a gripper open.
-static const uint8_t GRIPPER_INDEX      = 4;
-static const uint8_t GRIPPER_CLOSED_DEG = 30; // tune: closed-but-not-crushing
-
 // Rest pose: arm parked up and back so the scanner's view of the game phone
 // stays clear, and (per project direction) the servos relax between words.
-static const uint8_t REST_POSE_DEG[SERVO_COUNT] = { 90, 30, 150, 90, 30 };
+static const uint8_t REST_POSE_DEG[SERVO_COUNT] = { 90, 30, 150, 90 };
 
 // Hardcoded factory defaults for the 16 cell poses. These are placeholders -
 // recalibrate in the app and save to EEPROM; saved poses override these on
 // boot. Cell index = row * 4 + col, row 0 at the top of the words board.
 static const uint8_t FACTORY_POSES[16][SERVO_COUNT] = {
-  { 90, 60, 90, 90, 30 }, { 90, 60, 90, 90, 30 }, { 90, 60, 90, 90, 30 }, { 90, 60, 90, 90, 30 },
-  { 90, 70, 80, 90, 30 }, { 90, 70, 80, 90, 30 }, { 90, 70, 80, 90, 30 }, { 90, 70, 80, 90, 30 },
-  { 90, 80, 70, 90, 30 }, { 90, 80, 70, 90, 30 }, { 90, 80, 70, 90, 30 }, { 90, 80, 70, 90, 30 },
-  { 90, 90, 60, 90, 30 }, { 90, 90, 60, 90, 30 }, { 90, 90, 60, 90, 30 }, { 90, 90, 60, 90, 30 },
+  { 90, 60, 90, 90 }, { 90, 60, 90, 90 }, { 90, 60, 90, 90 }, { 90, 60, 90, 90 },
+  { 90, 70, 80, 90 }, { 90, 70, 80, 90 }, { 90, 70, 80, 90 }, { 90, 70, 80, 90 },
+  { 90, 80, 70, 90 }, { 90, 80, 70, 90 }, { 90, 80, 70, 90 }, { 90, 80, 70, 90 },
+  { 90, 90, 60, 90 }, { 90, 90, 60, 90 }, { 90, 90, 60, 90 }, { 90, 90, 60, 90 },
 };
 
 // Motion timing.
@@ -126,12 +128,15 @@ static const uint16_t JOG_KICK_MS = 50;
 // Button debounce.
 static const uint16_t BTN_DEBOUNCE_MS = 50;
 
-// EEPROM layout: magic byte 0xA5, then 16 poses x 5 bytes.
-static const uint8_t  EEPROM_MAGIC      = 0xA5;
+// EEPROM layout: magic byte 0xA6, then 16 poses x 4 bytes.
+// Bumped from 0xA5 (five-servo poses) to 0xA6 (four-servo poses, stylus mod):
+// every old save silently fails the magic check and the cell/rest poses fall
+// back to FACTORY_POSES / REST_POSE_DEG. RECALIBRATE AFTER FLASHING.
+static const uint8_t  EEPROM_MAGIC      = 0xA6;
 static const uint16_t EEPROM_MAGIC_ADDR = 0;
 static const uint16_t EEPROM_POSE_BASE  = 1;
-// Rest pose (5 bytes) follows the cell poses, with its own magic so EEPROMs
-// written by older firmware fall back to REST_POSE_DEG.
+// Rest pose (SERVO_COUNT bytes) follows the cell poses, with its own magic so
+// EEPROMs without it fall back to REST_POSE_DEG.
 static const uint16_t EEPROM_REST_BASE  = EEPROM_POSE_BASE + 16 * SERVO_COUNT;
 static const uint16_t EEPROM_REST_MAGIC_ADDR = EEPROM_REST_BASE + SERVO_COUNT;
 
@@ -226,11 +231,11 @@ void discardIncoming() {
   bufLen = 0;
 }
 
-// Moves ONE joint at a time. Driving all five servos together (rest pose from
-// a far-out cell is ~70 deg on several joints) pulls enough current to sag the
+// Moves ONE joint at a time. Driving all servos together (rest pose from a
+// far-out cell is ~70 deg on several joints) pulls enough current to sag the
 // supply and brown-out/reset the Uno, after which the arm and app disagree
 // about the pose. Order: lift shoulder/elbow first, base last.
-static const uint8_t MOVE_ORDER[SERVO_COUNT] = { 1, 2, 3, 0, 4 };
+static const uint8_t MOVE_ORDER[SERVO_COUNT] = { 1, 2, 3, 0 };
 
 void moveToPose(const uint8_t* pose) {
   for (uint8_t k = 0; k < SERVO_COUNT; k++) {
@@ -475,10 +480,6 @@ void setup() {
   }
   loadPosesFromEeprom();
 
-  // Hold the gripper at the saved rest value (the calibrated "closed on the
-  // stylus" angle) so boot doesn't snap it open/shut, then park at rest.
-  currentPose[GRIPPER_INDEX] = restPose[GRIPPER_INDEX];
-  writeServo(GRIPPER_INDEX, currentPose[GRIPPER_INDEX]);
   goToRest();
   delay(REST_TIMEOUT_MS);
 

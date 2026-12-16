@@ -35,7 +35,9 @@ Verified hardware, against the actual board:
   analog pins. This is the shield shipped with the miniArm starter kits; its I/O map below is
   from the published kit listing, and the arm's channel assignments are confirmed from the
   physical board.
-- **Arm servos (5):** plug into shield channels 1–5. Channel 6 (S6, D2) is unused aux.
+- **Arm servos (4):** plug into shield channels 2–5 (wrist, elbow, shoulder, base). The gripper
+  servo is off the arm entirely: a fixed stylus tip is bolted on in its place, so channel 1
+  (S1, D7) is vacated and channel 6 (S6, D2) remains unused aux.
 - **Bluetooth module:** soldered header on the shield's underside (`5V, GND, MCU_RX, MCU_TX`).
   `MCU_RX`/`MCU_TX` are the Atmega328's hardware UART pins (D0 RX / D1 TX). The module is an
   HM-10-class BLE-to-UART bridge, which is what Web Bluetooth in Bluefy can see.
@@ -50,11 +52,10 @@ Verified hardware, against the actual board:
 | 1                               | Shoulder  | ch4            | D4            |
 | 2                               | Elbow     | ch3            | D5            |
 | 3                               | Wrist     | ch2            | D6            |
-| 4                               | Gripper   | ch1            | D7            |
 
-The app's wire protocol uses servo indices 0–4 in base→gripper order; the firmware maps those
-onto the shield's D-pins in `SERVO_PINS`. The gripper is index 4 on the wire even though it is
-channel 1 on the shield.
+The app's wire protocol uses servo indices 0–3 in base→wrist order; the firmware maps those
+onto the shield's D-pins in `SERVO_PINS`. Nothing is attached to ch1/D7 since the gripper came
+off.
 
 Other shield resources the firmware uses:
 
@@ -66,22 +67,22 @@ Other shield resources the firmware uses:
 
 Knob map (stock firmware only — the auto-words firmware ignores the knobs):
 
-| Knob (Pot) | Analog pin | Arm joint | Shield channel |
-| ---------- | ---------- | --------- | -------------- |
-| 1          | A0         | Gripper   | ch1            |
-| 2          | A1         | Wrist     | ch2            |
-| 3          | A2         | Elbow     | ch3            |
-| 4          | A3         | Shoulder  | ch4            |
-| 5          | A4         | Base      | ch5            |
-| 6          | A5         | aux       | ch6            |
+| Knob (Pot) | Analog pin | Arm joint            | Shield channel |
+| ---------- | ---------- | -------------------- | -------------- |
+| 1          | A0         | (was gripper, removed) | ch1          |
+| 2          | A1         | Wrist                | ch2            |
+| 3          | A2         | Elbow                | ch3            |
+| 4          | A3         | Shoulder             | ch4            |
+| 5          | A4         | Base                 | ch5            |
+| 6          | A5         | aux                  | ch6            |
 
 Knobs 4 and 5 share A4/A5 with the Uno's I²C SDA/SCL lines, so attaching any I²C peripheral to
 the shield fights those two knobs. Knob direction per joint depends on servo mounting orientation
 and is not normalized. While the app is connected, do NOT drive the arm with the knobs: the
 firmware cannot see those moves, so app jogs would be relative to stale angles.
 
-Shield resources present but unused: aux servo ch6 (D2), yellow button (D9), smart LED (D13),
-the six knobs (A0–A5).
+Shield resources present but unused: vacated gripper servo channel ch1 (D7), aux servo ch6 (D2),
+yellow button (D9), smart LED (D13), the six knobs (A0–A5).
 
 ### Design choices baked into the firmware
 
@@ -97,11 +98,13 @@ the six knobs (A0–A5).
   - There is no live USB debug console while the BLE module is attached. The firmware's USB
     `CAL/SAVE/LIST` console is compiled out by default (`USB_DEBUG 0`); flip it to `1` only with
     the module unplugged, or use the in-app Calibrate panel instead (which works over BLE).
-- **16 saved cell poses, in EEPROM.** Each of the 16 board cells stores five servo angles.
+- **16 saved cell poses, in EEPROM.** Each of the 16 board cells stores four servo angles.
   Factory defaults are baked into the sketch as placeholders; the in-app Calibrate panel saves
   real values to EEPROM where they survive power cycles and take precedence on boot.
-- **Gripper stays closed.** The stylus lives in the gripper. Lifting between words and cells is
-  done by the whole arm moving to a rest pose, never by opening the gripper.
+- **Fixed stylus tip.** The gripper servo is off the arm; a stationary stylus tip is mounted to
+  the wrist instead. Lifting between words and cells is done by the whole arm moving to a rest
+  pose. The stylus-mod firmware bumps the EEPROM magic from 0xA5 to 0xA6, so poses saved under
+  the five-servo firmware are ignored on first boot: recalibrate all cells after flashing.
 - **Physical rest-lock on the red button.** One press drives the arm to rest and latches a
   hardware interlock: while latched, the firmware silently drops every motion packet (WORD,
   REST, JOG, GOTO, SAVE) and the app shows the lock. A second press clears it. POSE and LIST
@@ -144,18 +147,18 @@ App -> arm:
 - `[0x03][servo][delta]` — jog one servo (int8 degrees)
 - `[0x04]` — read current pose (responds with POSE)
 - `[0x05][cell]` — move to one cell
-- `[0x06][cell][s0..s4]` — save pose for one cell
+- `[0x06][cell][s0..s3]` — save pose for one cell
 - `[0x07]` — report all 16 saved poses
 
 Arm -> app (notifications starting with 0xAA):
 
 - `[0xAA][0x01]` — done with the current move
 - `[0xAA][0x02][locked]` — rest-lock state changed (1 = red-button lock engaged, 0 = released)
-- `[0xAA][0x04][s0..s4]` — current pose
-- `[0xAA][0x06][cell][s0..s4]` — one saved pose
+- `[0xAA][0x04][s0..s3]` — current pose
+- `[0xAA][0x06][cell][s0..s3]` — one saved pose
 
-Gripper stays closed around the stylus the whole time; the arm lifts the stylus between words by
-going to a rest pose, not by opening the gripper.
+The stylus tip is a fixed mount on the wrist; the arm lifts it between words by going to a rest
+pose.
 
 ## Deploy
 

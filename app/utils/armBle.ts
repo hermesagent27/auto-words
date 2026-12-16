@@ -11,14 +11,14 @@
  *   [0x03][servo][delta] JOG   jog one servo, delta is int8 degrees
  *   [0x04]             POSE   request the current servo pose report
  *   [0x05][cell]       GOTO   move to the saved pose for one cell (0..15) or the rest spot (16)
- *   [0x06][cell][s0..s4] SAVE  persist five servo angles for one cell (0..15) or the rest spot (16)
+ *   [0x06][cell][s0..s3] SAVE  persist four servo angles for one cell (0..15) or the rest spot (16)
  *   [0x07]             LIST   request all 16 saved poses plus the rest spot (slot 16)
  *
  * Arm -> app (notifications), each starts with 0xAA then a type byte:
  *   [0xAA][0x01]          DONE  firmware finished the queued move
  *   [0xAA][0x02][locked]  REST LOCK  red-button rest latch (locked: 1, unlocked: 0)
- *   [0xAA][0x04][s0..s4]  POSE  current commanded servo angles
- *   [0xAA][0x06][cell][s0..s4] POSE entry for one slot (17 per LIST; slot 16 = rest spot)
+ *   [0xAA][0x04][s0..s3]  POSE  current commanded servo angles
+ *   [0xAA][0x06][cell][s0..s3] POSE entry for one slot (17 per LIST; slot 16 = rest spot)
  *
  * While the red-button REST LOCK is latched on the arm, the firmware ignores
  * all motion/calibration packets (WORD, REST, JOG, GOTO, SAVE); POSE and LIST
@@ -46,7 +46,7 @@ export const NOTIFY = {
   POSE_ENTRY: 0x06,
 } as const;
 
-export const SERVO_COUNT = 5;
+export const SERVO_COUNT = 4; // gripper removed: fixed stylus tip on the wrist
 export const CELL_COUNT = 16;
 
 export type ArmStatus = "unsupported" | "disconnected" | "connecting" | "connected";

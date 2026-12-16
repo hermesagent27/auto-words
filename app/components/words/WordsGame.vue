@@ -8,9 +8,9 @@ import { projectBoardPoint } from "~/utils/boardGeometry";
 import { createBoardConsensus, createWordChangeMonitor, currentConfirmedBoard, hasEnoughReadableTiles } from "~/utils/consensus";
 import { predictPathPosition, suggestedWords } from "~/utils/solver";
 
-// Servo display labels; the atmega's servo indices 0..4 are base, shoulder,
-// elbow, wrist, and gripper.
-const SERVO_NAMES = ["Base", "Shoulder", "Elbow", "Wrist", "Gripper"];
+// Servo display labels; the atmega's servo indices 0..3 are base, shoulder,
+// elbow, and wrist. The gripper is off the arm (fixed stylus tip instead).
+const SERVO_NAMES = ["Base", "Shoulder", "Elbow", "Wrist"];
 
 const { trie, error: dictionaryError, load: loadWords, remove: removeWord } = useWordList();
 const { videoEl, canvasEl, ready: cameraReady, error: cameraError, start: startCamera, stop: stopCamera, captureFrame } = useCamera();
