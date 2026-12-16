@@ -6,7 +6,9 @@
  * read/write/notify characteristic carrying our packet protocol.
  *
  * Packet bytes (one packet per write, app -> arm):
- *   [0x01][L][i0..iN]  WORD   play a word path, N+1 cell indices 0..15 row-major (N = L-1)
+ *   [0x01][L][i0..iN]           WORD       play a word path at the firmware's default rate
+ *   [0x08][L][stepMs][i0..iN]   WORD_TIMED play a word path, per-degree interpolation delay
+ *                                          stepMs (uint8, 10..100ms by app slider; clamped there)
  *   [0x02]             REST   move to rest pose
  *   [0x03][servo][delta] JOG   jog one servo, delta is int8 degrees
  *   [0x04]             POSE   request the current servo pose report
@@ -30,6 +32,7 @@ export const ARM_CHARACTERISTIC_UUID = "0000ffe1-0000-1000-8000-00805f9b34fb";
 
 export const PACKET = {
   WORD: 0x01,
+  WORD_TIMED: 0x08,
   REST: 0x02,
   JOG: 0x03,
   POSE: 0x04,
@@ -45,6 +48,11 @@ export const NOTIFY = {
   POSE: 0x04,
   POSE_ENTRY: 0x06,
 } as const;
+
+// Interpolation step-delay bounds the firmware honors on WORD_TIMED. Kept in
+// sync with clampMoveStepMs() in auto_words_arm.ino.
+export const ARM_STEP_MS_FIRMWARE_MIN = 5;
+export const ARM_STEP_MS_FIRMWARE_MAX = 200;
 
 export const SERVO_COUNT = 4; // gripper removed: fixed stylus tip on the wrist
 export const CELL_COUNT = 16;
@@ -214,6 +222,13 @@ export function createArmBle(callbacks: ArmBleCallbacks = {}) {
 
   const send = {
     word: (indices: number[]) => write([PACKET.WORD, indices.length, ...indices]),
+    // First queue element carries the per-word slew rate (ms per 1-degree step);
+    // the firmware clamps it into ARM_STEP_MS_FIRMWARE_* bounds. Callers always
+    // pass [stepMs, ...cells]; the guard just satisfies noUncheckedIndexedAccess.
+    wordTimed: (indices: number[]) => {
+      const stepMs = indices[0] ?? ARM_STEP_MS_FIRMWARE_MIN;
+      return write([PACKET.WORD_TIMED, indices.length - 1, stepMs, ...indices.slice(1)]);
+    },
     rest: () => write([PACKET.REST]),
     jog: (servo: number, delta: number, quiet = false) => write([PACKET.JOG, servo, delta & 0xFF], quiet),
     readPose: (quiet = false) => write([PACKET.POSE], quiet),

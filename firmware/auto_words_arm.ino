@@ -47,7 +47,10 @@
  *   a hardware interlock, not a pause.
  *
  * Packet protocol (binary, one packet per BLE write, app -> arm):
- *   [0x01][L][i0..iN]  WORD   play a word path (N+1 cell indices, N = L-1)
+ *   [0x01][L][i0..iN]           WORD       play a word path at MOVE_STEP_MS
+ *   [0x08][L][stepMs][i0..iN]   WORD_TIMED play a word path with a per-degree
+ *                                          interpolation delay of stepMs ms
+ *                                          (uint8, clamped 5..200 below)
  *   [0x02]             REST   move to rest pose
  *   [0x03][servo][delta] JOG  jog one servo by int8 degrees
  *   [0x04]             POSE   report the current commanded servo pose
@@ -98,11 +101,16 @@ static const uint8_t FACTORY_POSES[16][SERVO_COUNT] = {
   { 90, 90, 60, 90 }, { 90, 90, 60, 90 }, { 90, 90, 60, 90 }, { 90, 90, 60, 90 },
 };
 
-// Motion timing.
-static const uint16_t MOVE_STEP_MS    = 20;   // interpolation tick
-static const uint16_t INTER_CELL_MS   = 120;  // pause after reaching a cell
-static const uint16_t TAP_DWELL_MS    = 80;   // dwell at final touch of a cell
-static const uint16_t REST_TIMEOUT_MS = 1500;
+// Motion timing. MOVE_STEP_MS is the default interpolation tick (ms per
+// 1-degree step); WORD_TIMED can override it per word within
+// MOVE_STEP_MS_MIN..MAX so the app's speed slider can't demand a rate the
+// mechanics or the HM-10 link can't take.
+static const uint16_t MOVE_STEP_MS      = 20;  // interpolation tick, default
+static const uint16_t MOVE_STEP_MS_MIN  = 5;   // WORD_TIMED clamp floor
+static const uint16_t MOVE_STEP_MS_MAX  = 200; // WORD_TIMED clamp ceiling
+static const uint16_t INTER_CELL_MS     = 120; // pause after reaching a cell
+static const uint16_t TAP_DWELL_MS      = 80;  // dwell at final touch of a cell
+static const uint16_t REST_TIMEOUT_MS   = 1500;
 
 // BLE UART. HM-10-class modules default to 9600 baud; the app writes packets
 // and listens for notifications on this link.
@@ -142,6 +150,10 @@ static const uint16_t EEPROM_REST_MAGIC_ADDR = EEPROM_REST_BASE + SERVO_COUNT;
 
 // ---------------------------------------------------------------------------
 
+// Active interpolation tick: MOVE_STEP_MS unless the current WORD_TIMED play
+// overrode it. Setup/jog/rest moves always use the default.
+uint16_t moveStepMs = MOVE_STEP_MS;
+
 enum PacketType : uint8_t {
   PKT_WORD = 0x01,
   PKT_REST = 0x02,
@@ -150,6 +162,7 @@ enum PacketType : uint8_t {
   PKT_GOTO = 0x05,
   PKT_SAVE = 0x06,
   PKT_LIST = 0x07,
+  PKT_WORD_TIMED = 0x08,
 };
 
 enum NotifyType : uint8_t {
@@ -243,10 +256,16 @@ void moveToPose(const uint8_t* pose) {
     while (currentPose[i] != pose[i]) {
       currentPose[i] += (pose[i] > currentPose[i]) ? 1 : -1;
       writeServo(i, currentPose[i]);
-      delay(MOVE_STEP_MS);
+      delay(moveStepMs);
       discardIncoming();
     }
   }
+}
+
+uint16_t clampMoveStepMs(uint16_t stepMs) {
+  if (stepMs < MOVE_STEP_MS_MIN) return MOVE_STEP_MS_MIN;
+  if (stepMs > MOVE_STEP_MS_MAX) return MOVE_STEP_MS_MAX;
+  return stepMs;
 }
 
 void notifyBytes(const uint8_t* bytes, uint8_t len) {
@@ -321,11 +340,16 @@ void goToCell(uint8_t cell) {
   moveToPose(cellPoses[cell]);
 }
 
-void playWord(const uint8_t* cells, uint8_t count) {
-  if (!count) { notifyDone(); return; }
+void playWord(const uint8_t* cells, uint8_t count, uint16_t stepMs) {
+  // Snapshot per-word timing: a slider change mid-word mustn't alter the
+  // in-flight rate, and word moves run at the per-word step delay.
+  uint16_t savedStepMs = moveStepMs;
+  moveStepMs = clampMoveStepMs(stepMs);
+
+  if (!count) { moveStepMs = savedStepMs; notifyDone(); return; }
   for (uint8_t i = 0; i < count; i++) {
     // Bail mid-word if the operator slams the rest lock.
-    if (restLocked) { goToRest(); notifyDone(); return; }
+    if (restLocked) { goToRest(); moveStepMs = savedStepMs; notifyDone(); return; }
     uint8_t cell = cells[i];
     if (cell >= CELL_COUNT) continue;
     goToCell(cell);
@@ -333,6 +357,7 @@ void playWord(const uint8_t* cells, uint8_t count) {
   }
   delay(TAP_DWELL_MS);
   goToRest();
+  moveStepMs = savedStepMs;
   notifyDone();
 }
 
@@ -357,6 +382,10 @@ uint8_t expectedPacketLen() {
     case PKT_WORD:
       if (bufLen < 2) return 0;
       return (buf[1] > sizeof(buf) - 2) ? 0 : (uint8_t)(2 + buf[1]);
+    case PKT_WORD_TIMED:
+      if (bufLen < 2) return 0;
+      // stepMs byte + L cell indices must still fit the buffer.
+      return (buf[1] > sizeof(buf) - 3) ? 0 : (uint8_t)(3 + buf[1]);
     default: return 0;
   }
 }
@@ -376,7 +405,7 @@ void handleByte(uint8_t b) {
   if (need == 0) {
     // Unknown opcode or oversize WORD: drop. A WORD header still waiting for
     // its length byte is the only case that keeps buffering.
-    if (type == PKT_WORD && bufLen < 2) return;
+    if ((type == PKT_WORD || type == PKT_WORD_TIMED) && bufLen < 2) return;
     bufLen = 0;
     return;
   }
@@ -398,7 +427,8 @@ void handleByte(uint8_t b) {
   }
 
   switch (type) {
-    case PKT_WORD: playWord(buf + 2, buf[1]); break;
+    case PKT_WORD: playWord(buf + 2, buf[1], MOVE_STEP_MS); break;
+    case PKT_WORD_TIMED: playWord(buf + 3, buf[1], buf[2]); break;
     case PKT_REST: goToRest(); notifyDone(); break;
     case PKT_JOG: {
       uint8_t servo = buf[1];

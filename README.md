@@ -142,7 +142,10 @@ Service `0000FFE0-0000-1000-8000-00805F9B34FB`, characteristic
 
 App -> arm:
 
-- `[0x01][L][i0..iN]` — play one word: N+1 cell indices 0..15 (N = L-1)
+- `[0x01][L][i0..iN]` — play one word at the firmware's default 20 ms/deg interpolation rate
+- `[0x08][L][stepMs][i0..iN]` — play one word at `stepMs` ms per 1-degree interpolation step
+  (uint8, firmware clamps 5..200). The app's Settings slider sends words through this packet so
+  Tristan can tune arm play speed without reflashing; a word in flight keeps its own rate.
 - `[0x02]` — rest pose
 - `[0x03][servo][delta]` — jog one servo (int8 degrees)
 - `[0x04]` — read current pose (responds with POSE)

@@ -53,6 +53,14 @@ let scanContext: CanvasRenderingContext2D | null = null;
 // Arm BLE state. The arm is the playback: instead of drawing/speaking each
 // word, we send its cell sequence to the arm and wait for a "done" notify.
 
+// Arm play speed, sent per-word as the firmware's interpolation step delay:
+// ms between each 1-degree servo step. 10 ms is the fastest safe rate (a
+// cheap hobby servo slews ~400 deg/s); the firmware default is 20.
+const ARM_STEP_MS_MIN = 10;
+const ARM_STEP_MS_MAX = 100;
+const ARM_STEP_MS_DEFAULT = 20;
+const armMoveStepMs = ref(ARM_STEP_MS_DEFAULT);
+
 const armStatus = ref<string>("unsupported");
 const armError = ref<string | null>(null);
 // True while the arm's physical red-button rest lock is latched. Firmware
@@ -172,7 +180,7 @@ async function armSendNext(): Promise<void> {
     return;
   }
   try {
-    await arm.send.word(next);
+    await arm.send.wordTimed(next);
     if (armDoneTimeout !== null)
       clearTimeout(armDoneTimeout);
     armDoneTimeout = setTimeout(() => {
@@ -327,7 +335,7 @@ function sendWordsToArm() {
   armError.value = null;
   stopPlayback();
   armSendQueue.push(...selectedWords.value.map((word, index) =>
-    currentCellIndices(word, selectedWords.value.slice(0, index))));
+    [armMoveStepMs.value, ...currentCellIndices(word, selectedWords.value.slice(0, index))]));
   armSending = true;
   playbackActive = true;
   statusLine.value = `Sending ${armSendQueue.length} word${armSendQueue.length === 1 ? "" : "s"} to the arm…`;
@@ -416,7 +424,7 @@ const settingsOpen = ref(false);
 const SETTINGS_COOKIE = "words-settings-v1";
 const COOKIE_MAX_AGE = "path=/; max-age=31536000; samesite=strict";
 
-type PersistedSettings = { suggestion: SuggestionMode; camera: boolean };
+type PersistedSettings = { suggestion: SuggestionMode; camera: boolean; armMoveStepMs?: number };
 
 const suggestionMode = ref<SuggestionMode>("score");
 const cameraWanted = ref(false);
@@ -432,9 +440,13 @@ function readSettingsCookie(): PersistedSettings | null {
       return null;
     const parsed = JSON.parse(decodeURIComponent(raw));
     const suggestion = parsed.suggestion === "longest" ? "longest" : "score";
+    const step = Number(parsed.armMoveStepMs);
     return {
       suggestion,
       camera: parsed.camera === true,
+      armMoveStepMs: Number.isFinite(step)
+        ? Math.min(ARM_STEP_MS_MAX, Math.max(ARM_STEP_MS_MIN, Math.round(step)))
+        : ARM_STEP_MS_DEFAULT,
     };
   }
   catch {
@@ -446,11 +458,21 @@ function persistSettings() {
   const value = encodeURIComponent(JSON.stringify({
     suggestion: suggestionMode.value,
     camera: cameraWanted.value,
+    armMoveStepMs: armMoveStepMs.value,
   } satisfies PersistedSettings));
   document.cookie = `${SETTINGS_COOKIE}=${value}; ${COOKIE_MAX_AGE}`;
 }
 
 const wordToRemove = ref("");
+
+// Arm play-speed slider. Every change persists so the next word queue goes
+// out at this rate; the in-flight word (if any) keeps its own speed since
+// the firmware snapshots it per packet.
+function applyArmMoveStepMs(value: number) {
+  armMoveStepMs.value = value;
+  persistSettings();
+}
+
 const removingWord = ref(false);
 const removeWordMessage = ref<string | null>(null);
 
@@ -877,6 +899,7 @@ onMounted(async () => {
   const saved = readSettingsCookie();
   suggestionMode.value = saved?.suggestion ?? "score";
   cameraWanted.value = saved?.camera === true;
+  armMoveStepMs.value = saved?.armMoveStepMs ?? ARM_STEP_MS_DEFAULT;
   if (!cameraWanted.value) {
     statusLine.value = "Tap the camera button to start the camera";
   }
@@ -1021,6 +1044,27 @@ const calibrateLabel = computed(() =>
               >
                 Longest words
               </button>
+            </div>
+            <div class="divider my-2" />
+            <p class="text-sm font-semibold">
+              Arm speed
+            </p>
+            <p class="mt-0.5 text-xs text-base-content/70">
+              Slew rate while a word plays. Faster finishes sooner; slower is gentler on the
+              servos.
+            </p>
+            <div class="mt-1 flex items-center gap-2">
+              <input
+                type="range"
+                class="range range-sm range-primary min-w-0 flex-1"
+                :min="ARM_STEP_MS_MAX"
+                :max="ARM_STEP_MS_MIN"
+                :step="5"
+                :value="armMoveStepMs"
+                aria-label="Arm move speed"
+                @input="applyArmMoveStepMs(Number(($event.target as HTMLInputElement).value))"
+              >
+              <span class="w-12 shrink-0 text-right font-mono text-xs">{{ armMoveStepMs }}ms</span>
             </div>
             <div class="divider my-2" />
             <p class="text-sm font-semibold">
