@@ -134,6 +134,39 @@ function currentCellIndices(word: ScoredWord, previous: ScoredWord[]): number[] 
     .map(step => step.row * 4 + step.col);
 }
 
+/**
+ * Insert intermediate cell stops between far-apart cells so the miniArm's
+ * stylus doesn't arc upward and lift off the screen during long joint-space
+ * moves. The firmware plays every cell it's handed, so these via-points act
+ * as low-altitude waypoints without any firmware change.
+ *
+ * Threshold: a Manhattan distance of 3 or more steps on the 4x4 grid gets a
+ * midpoint. (Rows and cols are both 0..3, so max possible distance is 6.)
+ */
+function withViaPoints(cells: number[]): number[] {
+  if (cells.length < 2)
+    return [...cells];
+  const result: number[] = [];
+  for (let i = 0; i < cells.length; i++) {
+    if (i > 0) {
+      const prev = cells[i - 1]!;
+      const curr = cells[i]!;
+      const prevRow = Math.floor(prev / 4);
+      const prevCol = prev % 4;
+      const currRow = Math.floor(curr / 4);
+      const currCol = curr % 4;
+      const manhattan = Math.abs(prevRow - currRow) + Math.abs(prevCol - currCol);
+      if (manhattan > 2) {
+        const midRow = Math.round((prevRow + currRow) / 2);
+        const midCol = Math.round((prevCol + currCol) / 2);
+        result.push(midRow * 4 + midCol);
+      }
+    }
+    result.push(cells[i]!);
+  }
+  return result;
+}
+
 const arm = createArmBle({
   onStatus: status => (armStatus.value = status),
   onDone: () => {
@@ -335,7 +368,7 @@ function sendWordsToArm() {
   armError.value = null;
   stopPlayback();
   armSendQueue.push(...selectedWords.value.map((word, index) =>
-    [armMoveStepMs.value, ...currentCellIndices(word, selectedWords.value.slice(0, index))]));
+    [armMoveStepMs.value, ...withViaPoints(currentCellIndices(word, selectedWords.value.slice(0, index)))]));
   armSending = true;
   playbackActive = true;
   statusLine.value = `Sending ${armSendQueue.length} word${armSendQueue.length === 1 ? "" : "s"} to the arm…`;
