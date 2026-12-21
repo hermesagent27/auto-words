@@ -1,27 +1,30 @@
 /*
  * auto_words_arm.ino
  *
- * auto-words arm firmware for the LewanSoul miniArm sitting on the
- * "Uno 6CH Knob Shield V1.1" stacked on the stock Atmega328 (Uno) board.
+ * auto-words gantry firmware for the "Uno 6CH Knob Shield V1.1" stacked on
+ * the stock Atmega328 (Uno) board.
  *
  * The auto-words web app (opened in Bluefy on iOS) sends word paths over BLE
  * as cell indices 0..15 (row 0 col 0 = index 0). The onboard Bluetooth module
  * is wired to the hardware UART (D0/D1), so this sketch talks BLE on the
- * stock `Serial` and drives the four servos as plain PWM outputs via the
- * Arduino Servo library — there is no serial servo bus on this shield.
+ * stock `Serial` and drives the servos as plain PWM outputs via the Arduino
+ * Servo library — there is no serial servo bus on this shield.
  *
- * STYLUS MOD: the gripper joint (formerly shield ch1/D7) is REMOVED from the
- * arm. A stationary stylus tip is fixed to the wrist in its place, so there
- * are only four servos and nothing ever opens or closes a claw. D7 gets no
- * Servo object and the wire protocol carries four angles per pose.
+ * GANTRY CONVERSION (2026-12-21): this is no longer the LewanSoul miniArm.
+ * The controller's servo channels now drive a 3-axis gantry that carries a
+ * passive capacitive stylus over the word board:
+ *   shield ch1/D7 -> X axis, gantry side-to-side (the old gripper motor)
+ *   shield ch3/D5 -> Z axis, stylus up/down    (a new MG90S)
+ *   shield ch5/D3 -> Y axis, gantry fore-aft   (the old base motor)
+ * Channels 2/4/6 are unplugged. Every axis rests at 90 degrees (mid-travel)
+ * and the rig powers on, drives all three to rest, and sits holding there
+ * until the app sends a packet. Wire protocol carries three angles per pose.
  *
  * Shield I/O map (published for the Uno 6CH Knob Shield V1.1):
- *   servo channel 1            -> D7   (vacated: was the gripper, removed)
- *   servo channel 2 (wrist)    -> D6
- *   servo channel 3 (elbow)    -> D5
- *   servo channel 4 (shoulder) -> D4
- *   servo channel 5 (base)     -> D3
- *   servo channel 6 (aux)      -> D2   (unused)
+ *   servo channel 1            -> D7   (X axis)
+ *   servo channel 3            -> D5   (Z axis)
+ *   servo channel 5            -> D3   (Y axis)
+ *   servo channel 2 / 4 / 6    -> D6/D4/D2 (unplugged)
  *   red pushbutton             -> D8   (physical REST trigger, see below)
  *   yellow pushbutton          -> D9   (unused)
  *   buzzer                     -> D11  (one beep on BLE connect)
@@ -55,17 +58,20 @@
  *   [0x03][servo][delta] JOG  jog one servo by int8 degrees
  *   [0x04]             POSE   report the current commanded servo pose
  *   [0x05][cell]       GOTO   move to the saved pose for one cell (0..15)
- *   [0x06][cell][s0..s3] SAVE persist a four-servo pose for one cell
+ *   [0x06][cell][s0..s2] SAVE persist a three-servo pose for one cell
  *   [0x07]             LIST   report all 16 saved poses
- *   Servo index order on the wire: 0=base, 1=shoulder, 2=elbow, 3=wrist
- *   (the firmware maps these onto shield channels internally; the gripper
- *   index 4 from older firmware is gone with the gripper itself).
+ *   [0x09][servo][deg] SET_MIN set the hard lower limit (deg) for one servo
+ *   [0x0A][servo][deg] SET_MAX set the hard upper limit (deg) for one servo
+ *   Servo index order on the wire: 0=X, 1=Z, 2=Y
+ *   (the firmware maps these onto shield channels internally; the old miniArm
+ *   base/shoulder/elbow/wrist indices are gone with the arm itself).
  *
  * Arm -> app (BLE notifications), each starts with 0xAA then a type byte:
  *   [0xAA][0x01]              DONE  finished the queued move
- *   [0xAA][0x04][s0..s3]      POSE  current commanded servo angles
- *   [0xAA][0x06][cell][s0..s3]      saved pose for one cell (16 per LIST)
+ *   [0xAA][0x04][s0..s2]      POSE  current commanded servo angles
+ *   [0xAA][0x06][cell][s0..s2]      saved pose for one cell (16 per LIST)
  *   [0xAA][0x02][locked]      REST LOCK state change (locked: 1, unlocked: 0)
+ *   [0xAA][0x08][servo][min][max]   LIMITS hard angle limits for one servo
  */
 
 #include <EEPROM.h>
@@ -74,32 +80,36 @@
 // ---------------------------------------------------------------------------
 // Configuration - everything Tristan might tweak lives in this block.
 
-// Servo pins, in WIRE-PROTOCOL servo-index order (0=base .. 3=wrist).
-// Shield channels: base=ch5=D3, shoulder=ch4=D4, elbow=ch3=D5, wrist=ch2=D6.
-// Ch1 (D7) is vacated: the gripper servo it drove is off the arm, replaced by
-// a fixed stylus tip on the wrist. Nothing attaches to D7.
-static const uint8_t SERVO_COUNT = 4;
-static const uint8_t SERVO_PINS[SERVO_COUNT] = { 3, 4, 5, 6 };
+// Servo pins, in WIRE-PROTOCOL servo-index order (0=X, 1=Z, 2=Y).
+// Shield channels: X=ch1=D7, Z=ch3=D5, Y=ch5=D3. Ch2/4/6 (D6/D4/D2) are
+// unplugged — the miniArm's wrist/shoulder/elbow/gripper channels are gone.
+static const uint8_t SERVO_COUNT = 3;
+static const uint8_t SERVO_PINS[SERVO_COUNT] = { 7, 5, 3 };
 static const char* SERVO_NAMES[SERVO_COUNT] = {
-  "base", "shoulder", "elbow", "wrist",
+  "x", "z", "y",
 };
 
 static const uint8_t PIN_BTN_REST = 8;   // red pushbutton (to GND, active low)
 static const uint8_t PIN_BUZZER   = 11;  // small buzzer
 
-// Rest pose: arm parked up and back so the scanner's view of the game phone
-// stays clear, and (per project direction) the servos relax between words.
-static const uint8_t REST_POSE_DEG[SERVO_COUNT] = { 90, 30, 150, 90 };
+// Rest pose: every gantry axis parked at mid-travel (90 deg) so the rig
+// powers up dead-center and holds until the app sends a packet.
+static const uint8_t REST_POSE_DEG[SERVO_COUNT] = { 90, 90, 90 };
 
 // Hardcoded factory defaults for the 16 cell poses. These are placeholders -
 // recalibrate in the app and save to EEPROM; saved poses override these on
 // boot. Cell index = row * 4 + col, row 0 at the top of the words board.
 static const uint8_t FACTORY_POSES[16][SERVO_COUNT] = {
-  { 90, 60, 90, 90 }, { 90, 60, 90, 90 }, { 90, 60, 90, 90 }, { 90, 60, 90, 90 },
-  { 90, 70, 80, 90 }, { 90, 70, 80, 90 }, { 90, 70, 80, 90 }, { 90, 70, 80, 90 },
-  { 90, 80, 70, 90 }, { 90, 80, 70, 90 }, { 90, 80, 70, 90 }, { 90, 80, 70, 90 },
-  { 90, 90, 60, 90 }, { 90, 90, 60, 90 }, { 90, 90, 60, 90 }, { 90, 90, 60, 90 },
+  { 90, 90, 90 }, { 90, 90, 90 }, { 90, 90, 90 }, { 90, 90, 90 },
+  { 90, 90, 90 }, { 90, 90, 90 }, { 90, 90, 90 }, { 90, 90, 90 },
+  { 90, 90, 90 }, { 90, 90, 90 }, { 90, 90, 90 }, { 90, 90, 90 },
+  { 90, 90, 90 }, { 90, 90, 90 }, { 90, 90, 90 }, { 90, 90, 90 },
 };
+
+// Hard per-axis travel limits (app-settable, EEPROM-backed). Defaults are the
+// full 0..180 servo range; each axis clamps at write time to its own [min,max].
+static const uint8_t LIMIT_MIN_DEFAULT = 0;
+static const uint8_t LIMIT_MAX_DEFAULT = 180;
 
 // Motion timing. MOVE_STEP_MS is the default interpolation tick (ms per
 // 1-degree step); WORD_TIMED can override it per word within
@@ -136,17 +146,22 @@ static const uint16_t JOG_KICK_MS = 50;
 // Button debounce.
 static const uint16_t BTN_DEBOUNCE_MS = 50;
 
-// EEPROM layout: magic byte 0xA6, then 16 poses x 4 bytes.
-// Bumped from 0xA5 (five-servo poses) to 0xA6 (four-servo poses, stylus mod):
-// every old save silently fails the magic check and the cell/rest poses fall
-// back to FACTORY_POSES / REST_POSE_DEG. RECALIBRATE AFTER FLASHING.
-static const uint8_t  EEPROM_MAGIC      = 0xA6;
+// EEPROM layout: magic byte, then 16 poses x 3 bytes, then the rest pose
+// (3 bytes + its own magic), then the per-axis min/max limit pairs.
+// Bumped 0xA5 (5-servo arm) -> 0xA6 (4-servo stylus mod) -> 0xA7 (gantry
+// conversion, 3 axes + limits): every old save silently fails the magic check
+// and the cell/rest poses fall back to FACTORY_POSES / REST_POSE_DEG, and the
+// limits fall back to LIMIT_MIN/MAX_DEFAULT. RECALIBRATE AFTER FLASHING.
+static const uint8_t  EEPROM_MAGIC      = 0xA7;
 static const uint16_t EEPROM_MAGIC_ADDR = 0;
 static const uint16_t EEPROM_POSE_BASE  = 1;
 // Rest pose (SERVO_COUNT bytes) follows the cell poses, with its own magic so
 // EEPROMs without it fall back to REST_POSE_DEG.
 static const uint16_t EEPROM_REST_BASE  = EEPROM_POSE_BASE + 16 * SERVO_COUNT;
 static const uint16_t EEPROM_REST_MAGIC_ADDR = EEPROM_REST_BASE + SERVO_COUNT;
+// Per-axis limits: SERVO_COUNT pairs [min, max], with their own magic.
+static const uint16_t EEPROM_LIMIT_BASE       = EEPROM_REST_MAGIC_ADDR + 1;
+static const uint16_t EEPROM_LIMIT_MAGIC_ADDR = EEPROM_LIMIT_BASE + 2 * SERVO_COUNT;
 
 // ---------------------------------------------------------------------------
 
@@ -163,6 +178,8 @@ enum PacketType : uint8_t {
   PKT_SAVE = 0x06,
   PKT_LIST = 0x07,
   PKT_WORD_TIMED = 0x08,
+  PKT_SET_MIN = 0x09,
+  PKT_SET_MAX = 0x0A,
 };
 
 enum NotifyType : uint8_t {
@@ -170,6 +187,7 @@ enum NotifyType : uint8_t {
   NOTIFY_REST_LOCK  = 0x02,
   NOTIFY_POSE       = 0x04,
   NOTIFY_POSE_ENTRY = 0x06,
+  NOTIFY_LIMITS     = 0x08,
 };
 static const uint8_t NOTIFY_MAGIC = 0xAA;
 
@@ -181,6 +199,8 @@ Servo servos[SERVO_COUNT];
 uint8_t currentPose[SERVO_COUNT];
 uint8_t cellPoses[CELL_COUNT][SERVO_COUNT];
 uint8_t restPose[SERVO_COUNT];
+uint8_t servoMin[SERVO_COUNT];
+uint8_t servoMax[SERVO_COUNT];
 
 // Hardware rest-lock state. When true, motion commands over BLE are dropped.
 bool restLocked = false;
@@ -210,6 +230,8 @@ unsigned long lastNotifyMs = 0;
 // ---------------------------------------------------------------------------
 
 void writeServo(uint8_t idx, uint8_t deg) {
+  if (deg < servoMin[idx]) deg = servoMin[idx];
+  if (deg > servoMax[idx]) deg = servoMax[idx];
   servos[idx].write(deg);
 }
 
@@ -308,6 +330,11 @@ void notifyRestLock() {
   notifyBytes(msg, sizeof(msg));
 }
 
+void notifyLimits(uint8_t servo) {
+  uint8_t msg[5] = { NOTIFY_MAGIC, NOTIFY_LIMITS, servo, servoMin[servo], servoMax[servo] };
+  notifyBytes(msg, sizeof(msg));
+}
+
 void notifyPose() {
   uint8_t msg[2 + SERVO_COUNT] = { NOTIFY_MAGIC, NOTIFY_POSE };
   for (uint8_t i = 0; i < SERVO_COUNT; i++) msg[2 + i] = currentPose[i];
@@ -331,11 +358,19 @@ void loadPosesFromEeprom() {
     for (uint8_t c = 0; c < CELL_COUNT; c++)
       for (uint8_t s = 0; s < SERVO_COUNT; s++)
         cellPoses[c][s] = FACTORY_POSES[c][s];
-    return;
+  } else {
+    for (uint8_t c = 0; c < CELL_COUNT; c++)
+      for (uint8_t s = 0; s < SERVO_COUNT; s++)
+        cellPoses[c][s] = min(EEPROM.read(EEPROM_POSE_BASE + c * SERVO_COUNT + s), (uint8_t)180);
   }
-  for (uint8_t c = 0; c < CELL_COUNT; c++)
-    for (uint8_t s = 0; s < SERVO_COUNT; s++)
-      cellPoses[c][s] = min(EEPROM.read(EEPROM_POSE_BASE + c * SERVO_COUNT + s), (uint8_t)180);
+  bool limitsSaved = EEPROM.read(EEPROM_LIMIT_MAGIC_ADDR) == EEPROM_MAGIC;
+  for (uint8_t s = 0; s < SERVO_COUNT; s++) {
+    uint8_t lo = limitsSaved ? min(EEPROM.read(EEPROM_LIMIT_BASE + 2 * s),     (uint8_t)180) : LIMIT_MIN_DEFAULT;
+    uint8_t hi = limitsSaved ? min(EEPROM.read(EEPROM_LIMIT_BASE + 2 * s + 1), (uint8_t)180) : LIMIT_MAX_DEFAULT;
+    if (lo > hi) { uint8_t tmp = lo; lo = hi; hi = tmp; }
+    servoMin[s] = lo;
+    servoMax[s] = hi;
+  }
 }
 
 void savePosesToEeprom() {
@@ -349,6 +384,12 @@ void saveRestToEeprom() {
   for (uint8_t s = 0; s < SERVO_COUNT; s++)
     EEPROM.write(EEPROM_REST_BASE + s, restPose[s]);
   EEPROM.write(EEPROM_REST_MAGIC_ADDR, EEPROM_MAGIC);
+}
+
+void saveLimitToEeprom(uint8_t servo) {
+  EEPROM.write(EEPROM_LIMIT_BASE + 2 * servo,     servoMin[servo]);
+  EEPROM.write(EEPROM_LIMIT_BASE + 2 * servo + 1, servoMax[servo]);
+  EEPROM.write(EEPROM_LIMIT_MAGIC_ADDR, EEPROM_MAGIC);
 }
 
 void goToRest() {
@@ -400,6 +441,8 @@ uint8_t expectedPacketLen() {
     case PKT_JOG:  return 3;
     case PKT_GOTO: return 2;
     case PKT_SAVE: return 2 + SERVO_COUNT;
+    case PKT_SET_MIN:
+    case PKT_SET_MAX: return 3;
     case PKT_WORD:
       if (bufLen < 2) return 0;
       return (buf[1] > sizeof(buf) - 2) ? 0 : (uint8_t)(2 + buf[1]);
@@ -456,8 +499,8 @@ void handleByte(uint8_t b) {
       int8_t delta = (int8_t)buf[2];
       if (servo < SERVO_COUNT) {
         int16_t next = (int16_t)currentPose[servo] + delta;
-        if (next < 0) next = 0;
-        if (next > 180) next = 180;
+        if (next < (int16_t)servoMin[servo]) next = servoMin[servo];
+        if (next > (int16_t)servoMax[servo]) next = servoMax[servo];
         currentPose[servo] = (uint8_t)next;
         jogServoTo(servo, currentPose[servo], delta > 0 ? 1 : (delta < 0 ? -1 : 0));
       }
@@ -465,6 +508,20 @@ void handleByte(uint8_t b) {
     }
     case PKT_POSE: notifyPose(); break;
     case PKT_GOTO: goToCell(buf[1]); notifyDone(); break;
+    case PKT_SET_MIN:
+    case PKT_SET_MAX: {
+      uint8_t servo = buf[1];
+      if (servo >= SERVO_COUNT) break;
+      uint8_t deg = min(buf[2], (uint8_t)180);
+      uint8_t lo = servoMin[servo], hi = servoMax[servo];
+      if (buf[0] == PKT_SET_MIN) lo = deg; else hi = deg;
+      if (lo > hi) { uint8_t tmp = lo; lo = hi; hi = tmp; }
+      servoMin[servo] = lo;
+      servoMax[servo] = hi;
+      saveLimitToEeprom(servo);
+      notifyLimits(servo);
+      break;
+    }
     case PKT_SAVE: {
       uint8_t cell = buf[1];
       if (cell == REST_SLOT) {
@@ -481,6 +538,7 @@ void handleByte(uint8_t b) {
     }
     case PKT_LIST:
       for (uint8_t c = 0; c <= REST_SLOT; c++) notifyPoseEntry(c);
+      for (uint8_t s = 0; s < SERVO_COUNT; s++) notifyLimits(s);
       break;
   }
   bufLen = 0;

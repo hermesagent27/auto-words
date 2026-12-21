@@ -25,12 +25,12 @@ async function githubError(e: unknown, fallback: string) {
 
 const POSES_PATH = "data/arm-poses.json";
 const CELL_COUNT = 16;
-const SERVO_COUNT = 4; // gripper removed: fixed stylus tip on the wrist
+const SERVO_COUNT = 3; // gantry: X (ch1/D7), Z (ch3/D5), Y (ch5/D3)
 
 /**
  * Persist the calibrated arm poses (16 board cells + slot 16 for the rest
  * spot) to data/arm-poses.json in the GitHub repo. Body: { poses: Record<cell,
- * [s0..s3]> }. Requires GITHUB_TOKEN (contents write) and GITHUB_REPO.
+ * [s0..s2]> }. Requires GITHUB_TOKEN (contents write) and GITHUB_REPO.
  */
 export default defineEventHandler(async (event) => {
   const body = await readBody<{ poses?: Record<string, number[]> }>(event);

@@ -13,14 +13,18 @@
  *   [0x03][servo][delta] JOG   jog one servo, delta is int8 degrees
  *   [0x04]             POSE   request the current servo pose report
  *   [0x05][cell]       GOTO   move to the saved pose for one cell (0..15) or the rest spot (16)
- *   [0x06][cell][s0..s3] SAVE  persist four servo angles for one cell (0..15) or the rest spot (16)
+ *   [0x06][cell][s0..s2] SAVE  persist three servo angles for one cell (0..15) or the rest spot (16)
  *   [0x07]             LIST   request all 16 saved poses plus the rest spot (slot 16)
+ *   [0x09][servo][deg] SET_MIN set the hard lower limit (deg) for one servo
+ *   [0x0A][servo][deg] SET_MAX set the hard upper limit (deg) for one servo
+ *   Servo index order: 0=X, 1=Z, 2=Y (the gantry axes; the miniArm joints are gone).
  *
  * Arm -> app (notifications), each starts with 0xAA then a type byte:
  *   [0xAA][0x01]          DONE  firmware finished the queued move
  *   [0xAA][0x02][locked]  REST LOCK  red-button rest latch (locked: 1, unlocked: 0)
- *   [0xAA][0x04][s0..s3]  POSE  current commanded servo angles
- *   [0xAA][0x06][cell][s0..s3] POSE entry for one slot (17 per LIST; slot 16 = rest spot)
+ *   [0xAA][0x04][s0..s2]  POSE  current commanded servo angles
+ *   [0xAA][0x06][cell][s0..s2] POSE entry for one slot (17 per LIST; slot 16 = rest spot)
+ *   [0xAA][0x08][servo][min][max]  LIMITS hard angle limits for one servo
  *
  * While the red-button REST LOCK is latched on the arm, the firmware ignores
  * all motion/calibration packets (WORD, REST, JOG, GOTO, SAVE); POSE and LIST
@@ -39,6 +43,8 @@ export const PACKET = {
   GOTO: 0x05,
   SAVE: 0x06,
   LIST: 0x07,
+  SET_MIN: 0x09,
+  SET_MAX: 0x0A,
 } as const;
 
 export const NOTIFY_MAGIC = 0xAA;
@@ -47,6 +53,7 @@ export const NOTIFY = {
   REST_LOCK: 0x02,
   POSE: 0x04,
   POSE_ENTRY: 0x06,
+  LIMITS: 0x08,
 } as const;
 
 // Interpolation step-delay bounds the firmware honors on WORD_TIMED. Kept in
@@ -54,7 +61,7 @@ export const NOTIFY = {
 export const ARM_STEP_MS_FIRMWARE_MIN = 5;
 export const ARM_STEP_MS_FIRMWARE_MAX = 200;
 
-export const SERVO_COUNT = 4; // gripper removed: fixed stylus tip on the wrist
+export const SERVO_COUNT = 3; // gantry: X (ch1/D7), Z (ch3/D5), Y (ch5/D3)
 export const CELL_COUNT = 16;
 
 export type ArmStatus = "unsupported" | "disconnected" | "connecting" | "connected";
@@ -68,6 +75,8 @@ export type ArmBleCallbacks = {
   onPose?: (pose: number[]) => void;
   /** One saved cell pose, after a LIST request. */
   onPoseEntry?: (cell: number, pose: number[]) => void;
+  /** Hard angle limits for one axis, after a LIST or SET_MIN/SET_MAX. */
+  onLimits?: (servo: number, min: number, max: number) => void;
   onError?: (message: string) => void;
 };
 
@@ -129,6 +138,10 @@ export function createArmBle(callbacks: ArmBleCallbacks = {}) {
     if (type === NOTIFY.POSE_ENTRY && value.byteLength >= 3 + SERVO_COUNT) {
       const cell = value.getUint8(2);
       callbacks.onPoseEntry?.(cell, Array.from({ length: SERVO_COUNT }, (_, i) => value.getUint8(3 + i)));
+      return;
+    }
+    if (type === NOTIFY.LIMITS && value.byteLength >= 5) {
+      callbacks.onLimits?.(value.getUint8(2), value.getUint8(3), value.getUint8(4));
     }
   }
 
@@ -235,6 +248,8 @@ export function createArmBle(callbacks: ArmBleCallbacks = {}) {
     goToPose: (cell: number) => write([PACKET.GOTO, cell]),
     savePose: (cell: number, pose: number[]) => write([PACKET.SAVE, cell, ...pose.slice(0, SERVO_COUNT)]),
     listPoses: () => write([PACKET.LIST]),
+    setMin: (servo: number, deg: number) => write([PACKET.SET_MIN, servo, Math.max(0, Math.min(180, deg))]),
+    setMax: (servo: number, deg: number) => write([PACKET.SET_MAX, servo, Math.max(0, Math.min(180, deg))]),
   };
 
   return {

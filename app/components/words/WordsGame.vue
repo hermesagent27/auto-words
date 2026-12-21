@@ -8,9 +8,9 @@ import { projectBoardPoint } from "~/utils/boardGeometry";
 import { createBoardConsensus, createWordChangeMonitor, currentConfirmedBoard, hasEnoughReadableTiles } from "~/utils/consensus";
 import { predictPathPosition, suggestedWords } from "~/utils/solver";
 
-// Servo display labels; the atmega's servo indices 0..3 are base, shoulder,
-// elbow, and wrist. The gripper is off the arm (fixed stylus tip instead).
-const SERVO_NAMES = ["Base", "Shoulder", "Elbow", "Wrist"];
+// Servo display labels; the atmega's servo indices 0..2 are the gantry axes
+// X, Z, Y. The miniArm's base/shoulder/elbow/wrist joints are gone.
+const SERVO_NAMES = ["X", "Z", "Y"];
 
 const { trie, error: dictionaryError, load: loadWords, remove: removeWord } = useWordList();
 const { videoEl, canvasEl, ready: cameraReady, error: cameraError, start: startCamera, stop: stopCamera, captureFrame } = useCamera();
@@ -77,6 +77,9 @@ const jogSize = ref(1);
 const calibLivePose = ref<number[] | null>(null);
 const calibCapturedPose = ref<number[] | null>(null);
 const calibSavedPoses = ref<Record<number, number[]>>({});
+// Hard per-axis travel limits shown in the Calibrate panel; the firmware owns
+// these (EEPROM-backed) and pushes them on LIST/SET_MIN/SET_MAX.
+const calibLimits = ref<Record<number, { min: number; max: number }>>({});
 let capturePosePending = false;
 let posesLoaded = false;
 let posesSyncTimer: ReturnType<typeof setTimeout> | null = null;
@@ -200,6 +203,9 @@ const arm = createArmBle({
     calibSavedPoses.value = { ...calibSavedPoses.value, [cell]: pose };
     schedulePosesSync();
   },
+  onLimits: (servo, min, max) => {
+    calibLimits.value = { ...calibLimits.value, [servo]: { min, max } };
+  },
   onError: message => (armError.value = message),
 });
 
@@ -254,8 +260,12 @@ const armStatusClass = computed(() => {
 async function connectArm() {
   armError.value = null;
   await arm.connect();
-  if (arm.connected)
+  if (arm.connected) {
     await arm.send.listPoses();
+    // Populate the live readout on connect so the Calibrate panel shows angles
+    // before any jog. LIST only fills the saved table, not calibLivePose.
+    await arm.send.readPose();
+  }
 }
 
 async function armRest() {
@@ -297,6 +307,27 @@ async function capturePose() {
   }
   catch (error: unknown) {
     capturePosePending = false;
+    armError.value = error instanceof Error ? error.message : String(error);
+  }
+}
+
+// Send an app-set hard limit for one axis. value comes straight from the
+// number input; the firmware swaps min/max out of order anyway, but we clamp
+// to the 0..180 servo range here so a stray keystroke can't send garbage.
+async function applyLimit(servo: number, kind: "min" | "max", value: number) {
+  if (!armConnected.value || armRestLocked.value)
+    return;
+  armError.value = null;
+  const deg = Math.max(0, Math.min(180, Math.round(Number(value))));
+  if (!Number.isFinite(deg))
+    return;
+  try {
+    if (kind === "min")
+      await arm.send.setMin(servo, deg);
+    else
+      await arm.send.setMax(servo, deg);
+  }
+  catch (error: unknown) {
     armError.value = error instanceof Error ? error.message : String(error);
   }
 }
@@ -1255,7 +1286,7 @@ const calibrateLabel = computed(() =>
             <p class="text-xs text-base-content/70">
               Jog the arm onto the center of one cell on the physical game board, capture its
               servo angles, then save that pose for that cell. Repeat for all 16 cells. Poses
-              persist on the arm itself.
+              persist on the arm itself. Min/max set each axis's hard travel limits.
             </p>
             <div class="flex flex-wrap items-center gap-2">
               <label class="text-xs">Cell</label>
@@ -1318,6 +1349,32 @@ const calibrateLabel = computed(() =>
               </button>
               <span class="font-mono text-xs">
                 {{ calibLivePose?.[servo] ?? '—' }}°
+              </span>
+              <span class="ml-2 flex items-center gap-1 text-xs text-base-content/70">
+                limits
+                <input
+                  type="number"
+                  class="input input-xs w-14"
+                  :value="calibLimits[servo]?.min ?? ''"
+                  placeholder="min"
+                  min="0"
+                  max="180"
+                  aria-label="Minimum angle"
+                  :disabled="!armConnected || armRestLocked"
+                  @change="applyLimit(servo, 'min', Number(($event.target as HTMLInputElement).value))"
+                >
+                –
+                <input
+                  type="number"
+                  class="input input-xs w-14"
+                  :value="calibLimits[servo]?.max ?? ''"
+                  placeholder="max"
+                  min="0"
+                  max="180"
+                  aria-label="Maximum angle"
+                  :disabled="!armConnected || armRestLocked"
+                  @change="applyLimit(servo, 'max', Number(($event.target as HTMLInputElement).value))"
+                >
               </span>
             </div>
             <div class="flex flex-wrap gap-2">
