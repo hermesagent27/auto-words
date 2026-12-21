@@ -32,14 +32,6 @@ let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 let playbackActive = false;
 let refreshDue = false;
 let revision = 0;
-// Silent "time running out" cue: 125s after the camera reports ready (the
-// game clock starts at camera-ready, permission accepted and stream live),
-// flash the stage background red twice over 300 ms. No audio, so no priming needed.
-const TIME_WARNING_MS = 3_000;
-const TIME_WARNING_FLASH_MS = 300;
-let timeWarningTimer: ReturnType<typeof setTimeout> | null = null;
-let timeWarningFlashTimer: ReturnType<typeof setTimeout> | null = null;
-const timeWarningFlashing = ref(false);
 let working = false;
 let pending: { frame: HTMLCanvasElement; revision: number } | null = null;
 let monitor: ReturnType<typeof createWordChangeMonitor> | null = null;
@@ -171,7 +163,13 @@ function withViaPoints(cells: number[]): number[] {
 }
 
 const arm = createArmBle({
-  onStatus: status => (armStatus.value = status),
+  onStatus: (status) => {
+    armStatus.value = status;
+    // Pulled the plug mid-lock? Without the arm there is no DONE to rescan
+    // on, so fall back to the no-arm time-based refresh.
+    if (status !== "connected" && frozen.value && !playbackActive && scanning.value)
+      scheduleBoardRefresh();
+  },
   onDone: () => {
     if (armDoneTimeout !== null)
       clearTimeout(armDoneTimeout);
@@ -445,28 +443,6 @@ function clearRefreshTimer() {
   if (refreshTimer !== null)
     clearTimeout(refreshTimer);
   refreshTimer = null;
-}
-
-function clearTimeWarning() {
-  if (timeWarningTimer !== null)
-    clearTimeout(timeWarningTimer);
-  timeWarningTimer = null;
-  if (timeWarningFlashTimer !== null)
-    clearTimeout(timeWarningFlashTimer);
-  timeWarningFlashTimer = null;
-  timeWarningFlashing.value = false;
-}
-
-function scheduleTimeWarning() {
-  clearTimeWarning();
-  timeWarningTimer = setTimeout(() => {
-    timeWarningTimer = null;
-    timeWarningFlashing.value = true;
-    timeWarningFlashTimer = setTimeout(() => {
-      timeWarningFlashTimer = null;
-      timeWarningFlashing.value = false;
-    }, TIME_WARNING_FLASH_MS);
-  }, TIME_WARNING_MS);
 }
 
 function scheduleBoardRefresh() {
@@ -767,7 +743,6 @@ onMounted(() => {
 
 onUnmounted(() => {
   cancelZoomAnimation();
-  clearTimeWarning();
   zoomResizeObserver?.disconnect();
   zoomResizeObserver = null;
 });
@@ -788,12 +763,20 @@ function lockSnapshot(frame: HTMLCanvasElement, board: Tile[][]) {
   context.drawImage(frame, 0, 0);
   frozen.value = { width: frame.width, height: frame.height };
   monitor = createWordChangeMonitor(board, selectedWords.value);
-  statusLine.value = selectedWords.value.length > 2
-    ? "Board locked — refreshing shortly or when a suggested word changes"
-    : `Board locked — refreshing shortly (0/${selectedWords.value.length} suggested words changed)`;
-  scheduleBoardRefresh();
-  if (armConnected.value)
+  if (armConnected.value) {
+    // Arm connected: the board stays locked until the gantry plays every word
+    // and parks at rest off the phone; finishPlayback() re-scans then, so the
+    // stylus never blocks the camera mid-word. No time-based refresh in this
+    // mode — the arm's DONE is the refresh signal.
+    statusLine.value = "Board locked — playing on the arm, will rescan when it parks";
     sendWordsToArm();
+  }
+  else {
+    statusLine.value = selectedWords.value.length > 2
+      ? "Board locked — refreshing shortly or when a suggested word changes"
+      : `Board locked — refreshing shortly (0/${selectedWords.value.length} suggested words changed)`;
+    scheduleBoardRefresh();
+  }
 }
 
 function startScanning() {
@@ -801,7 +784,7 @@ function startScanning() {
     return;
   scanning.value = true;
   scanTimer = setInterval(captureSnapshot, 250);
-  if (frozen.value)
+  if (frozen.value && !armConnected.value)
     scheduleBoardRefresh();
 }
 
@@ -914,9 +897,11 @@ async function processSnapshots() {
       if (monitor) {
         const progress = monitor.update(board, result.tiles);
         if (!progress.complete) {
-          statusLine.value = progress.total > 2
-            ? "Board locked — refreshing shortly or when a suggested word changes"
-            : `Board locked — refreshing shortly (${progress.count}/${progress.total} suggested words changed)`;
+          statusLine.value = armConnected.value
+            ? "Board locked — playing on the arm, will rescan when it parks"
+            : (progress.total > 2
+                ? "Board locked — refreshing shortly or when a suggested word changes"
+                : `Board locked — refreshing shortly (${progress.count}/${progress.total} suggested words changed)`);
           continue;
         }
         clearRefreshTimer();
@@ -994,7 +979,6 @@ async function startCameraOnce(): Promise<boolean> {
     cameraWanted.value = true;
     persistSettings();
     startScanning();
-    scheduleTimeWarning();
     return true;
   }
   cameraStarted = false;
@@ -1420,27 +1404,5 @@ const calibrateLabel = computed(() =>
         </div>
       </div>
     </div>
-    <div
-      v-if="timeWarningFlashing"
-      class="time-warning-flash pointer-events-none fixed inset-0 z-60"
-      aria-hidden="true"
-    />
   </div>
 </template>
-
-<style>
-.time-warning-flash {
-  background: rgb(239 68 68);
-  animation: time-warning-blink 0.15s ease-in-out 2;
-}
-
-@keyframes time-warning-blink {
-  0%,
-  100% {
-    opacity: 0;
-  }
-  50% {
-    opacity: 1;
-  }
-}
-</style>
