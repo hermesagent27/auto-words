@@ -3,10 +3,10 @@ import type { Point } from "~/utils/boardGeometry";
 import type { ScoredWord, SuggestionMode, Tile } from "~/utils/solver";
 
 import { readBoardAtCorners, warmupOcr } from "~/composables/useOcr";
-import { CELL_COUNT, createArmBle, SERVO_COUNT } from "~/utils/armBle";
+import { CELL_COUNT, CELL_PAUSE_FIRMWARE_MAX, CELL_PAUSE_FIRMWARE_MIN, CELL_RANGE_ANGLES, createArmBle, REST_SLOT, SERVO_COUNT } from "~/utils/armBle";
 import { projectBoardPoint } from "~/utils/boardGeometry";
 import { createBoardConsensus, createWordChangeMonitor, currentConfirmedBoard, hasEnoughReadableTiles } from "~/utils/consensus";
-import { predictPathPosition, suggestedWords } from "~/utils/solver";
+import { predictPathPosition, suggestedCombinations } from "~/utils/solver";
 
 // Servo display labels; the atmega's servo indices 0..2 are the gantry axes
 // X, Z, Y. The miniArm's base/shoulder/elbow/wrist joints are gone.
@@ -45,33 +45,113 @@ let scanContext: CanvasRenderingContext2D | null = null;
 // Arm BLE state. The arm is the playback: instead of drawing/speaking each
 // word, we send its cell sequence to the arm and wait for a "done" notify.
 
-// Arm play speed, sent per-word as the firmware's interpolation step delay:
-// ms between each 1-degree servo step. 10 ms is the fastest safe rate (a
-// cheap hobby servo slews ~400 deg/s); the firmware default is 20.
-const ARM_STEP_MS_MIN = 10;
-const ARM_STEP_MS_MAX = 100;
-const ARM_STEP_MS_DEFAULT = 20;
-const armMoveStepMs = ref(ARM_STEP_MS_DEFAULT);
+// Arm play speed. The Settings slider is 0..100% "motor speed"; internally
+// that maps onto the per-word interpolation step delay the firmware honors:
+// 100% = ARM_SPEED_FASTEST_STEP_MS (fastest safe slew), 0% =
+// ARM_SPEED_SLOWEST_STEP_MS. A word in flight keeps its own rate.
+const ARM_SPEED_SLOWEST_STEP_MS = 60;
+const ARM_SPEED_FASTEST_STEP_MS = 10;
+const ARM_SPEED_DEFAULT_PERCENT = 52; // 52% ~= the firmware's old 20 ms stock rate
+const ARM_WORD_DELAY_STEP_MS = 50;
+
+function speedPercentToStepMs(percent: number): number {
+  const clamped = Math.min(100, Math.max(0, Math.round(percent)));
+  return Math.round(ARM_SPEED_SLOWEST_STEP_MS + (ARM_SPEED_FASTEST_STEP_MS - ARM_SPEED_SLOWEST_STEP_MS) * (clamped / 100));
+}
+function stepMsToSpeedPercent(stepMs: number): number {
+  return Math.round(100 * (stepMs - ARM_SPEED_SLOWEST_STEP_MS) / (ARM_SPEED_FASTEST_STEP_MS - ARM_SPEED_SLOWEST_STEP_MS));
+}
+const armSpeedPercent = ref(ARM_SPEED_DEFAULT_PERCENT);
 
 const armStatus = ref<string>("unsupported");
 const armError = ref<string | null>(null);
 // True while the arm's physical red-button rest lock is latched. Firmware
 // drops motion packets in this state, so the UI must surface it.
 const armRestLocked = ref(false);
-const armSendQueue: number[][] = [];
+
+// ---------------------------------------------------------------------------
+// Humanizing. The goal is that a watcher cannot tell the gantry from a person
+// dragging a finger: the tapped point inside each tile is random per visit,
+// every move eases in/out and bows slightly off a straight line, the pause
+// between tiles and between words is a fresh random in its [min, max] band,
+// and once every MISTAKE_EVERY_MIN..MAX words the app deliberately flubs one
+// (a bogus random-tile swipe, or a mid-word wrong tile it has to backtrack).
+// All four knobs live in Settings and persist in the settings cookie.
+
+// Inter-word delay band (ms): the pause after one word finishes and the arm
+// parks at rest before the next word starts moving.
+const INTER_WORD_DEFAULT_MIN = 600;
+const INTER_WORD_DEFAULT_MAX = 1500;
+const interWordMinMs = ref(INTER_WORD_DEFAULT_MIN);
+const interWordMaxMs = ref(INTER_WORD_DEFAULT_MAX);
+
+// Inter-tile delay band (ms): sent per word as [min, max]; the firmware draws
+// a fresh uniform random in the band before moving to each next tile.
+const INTER_TILE_DEFAULT_MIN = 60;
+const INTER_TILE_DEFAULT_MAX = 220;
+const interTileMinMs = ref(INTER_TILE_DEFAULT_MIN);
+const interTileMaxMs = ref(INTER_TILE_DEFAULT_MAX);
+
+// Deliberate flub frequency: after each clean word, the next flub lands this
+// many words out, uniform in [MISTAKE_EVERY_MIN, MISTAKE_EVERY_MAX].
+const MISTAKE_EVERY_MIN = 3;
+const MISTAKE_EVERY_MAX = 7;
+let wordsUntilMistake = 0; // initialized to a fresh roll on first send
+
+// Slight off-straight bow added mid-segment by the firmware, signed degrees
+// on the X axis. ~2 deg reads as hand tremor, not as a rig move.
+const CURVE_DEG = 2;
+
+function randInt(lo: number, hi: number): number {
+  return lo + Math.floor(Math.random() * (hi - lo + 1));
+}
+function wait(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/**
+ * One queued arm move: either a word to PLAY (absolute XYZ poses, already
+ * jittered inside each cell's calibrated range) or a PAUSE (waitMs).
+ */
+type ArmQueueItem
+  = | { kind: "word"; stepMs: number; cellMinMs: number; cellMaxMs: number; curveDeg: number; poses: number[] }
+    | { kind: "pause"; waitMs: number };
+const armSendQueue: ArmQueueItem[] = [];
 let armSending = false;
 let armDoneTimeout: ReturnType<typeof setTimeout> | null = null;
 
 const armBleSupported = ref(false);
 const calibrateOpen = ref(false);
 const calibrateCell = ref(0);
+// Which corner of the selected cell's touch area is being captured/saved in
+// the Calibrate panel. The rest slot ignores this and always saves 3 angles.
+const calibrateCorner = ref<0 | 1>(0);
 const jogSize = ref(1);
 const calibLivePose = ref<number[] | null>(null);
 const calibCapturedPose = ref<number[] | null>(null);
+// Cells store their full 6-angle range (corner A then corner B, 3 angles
+// each); the rest slot keeps a 3-angle pose. Populated by LIST on connect and
+// mirrored up to /api/arm/poses for cross-device persistence.
 const calibSavedPoses = ref<Record<number, number[]>>({});
 // Hard per-axis travel limits shown in the Calibrate panel; the firmware owns
 // these (EEPROM-backed) and pushes them on LIST/SET_MIN/SET_MAX.
 const calibLimits = ref<Record<number, { min: number; max: number }>>({});
+
+/**
+ * The random touch point for one visit of one cell: a fresh uniform random
+ * per axis inside [min(A,B), max(A,B)] from the saved range. A cell with a
+ * degenerate range (uncalibrated, A == B) always returns its center.
+ */
+function randomPoseInCellRange(cell: number): number[] | null {
+  const range = calibSavedPoses.value[cell];
+  if (!range || range.length < CELL_RANGE_ANGLES)
+    return null;
+  return [0, 1, 2].map((s) => {
+    const a = range[s]!;
+    const b = range[s + SERVO_COUNT]!;
+    return randInt(Math.min(a, b), Math.max(a, b));
+  });
+}
 let capturePosePending = false;
 let posesLoaded = false;
 let posesSyncTimer: ReturnType<typeof setTimeout> | null = null;
@@ -216,8 +296,15 @@ async function armSendNext(): Promise<void> {
     finishPlayback();
     return;
   }
+  // Inter-word pause: the arm is parked at rest after the previous word; hold
+  // for a fresh random in the [min, max] band, then move on to the next word.
+  if (next.kind === "pause") {
+    await wait(next.waitMs);
+    void armSendNext();
+    return;
+  }
   try {
-    await arm.send.wordTimed(next);
+    await arm.send.wordHuman(next.stepMs, next.cellMinMs, next.cellMaxMs, next.curveDeg, next.poses);
     if (armDoneTimeout !== null)
       clearTimeout(armDoneTimeout);
     armDoneTimeout = setTimeout(() => {
@@ -371,20 +458,122 @@ async function testGoToCell() {
 
 async function saveCellPose() {
   if (!calibCapturedPose.value) {
-    armError.value = "Nothing captured yet. Jog the arm onto the cell, then Capture.";
+    armError.value = "Nothing captured yet. Jog the arm onto the corner, then Capture.";
     return;
   }
-  const pose = calibCapturedPose.value.slice(0, SERVO_COUNT);
-  if (pose.length < SERVO_COUNT)
+  const cell = calibrateCell.value;
+  // Rest slot always saves the plain 3-angle pose; a cell saves the captured
+  // corner into the right half of its 6-angle range, reusing the other
+  // corner from the saved table or mirroring this capture if none exists.
+  if (cell === REST_SLOT) {
+    const pose = calibCapturedPose.value.slice(0, SERVO_COUNT);
+    if (pose.length < SERVO_COUNT)
+      return;
+    try {
+      await arm.send.savePose(cell, pose);
+      calibSavedPoses.value = { ...calibSavedPoses.value, [cell]: pose };
+      schedulePosesSync();
+    }
+    catch (error: unknown) {
+      armError.value = error instanceof Error ? error.message : String(error);
+    }
     return;
+  }
+  const captured = calibCapturedPose.value.slice(0, SERVO_COUNT);
+  const existing = calibSavedPoses.value[cell];
+  const range: number[] = existing && existing.length >= CELL_RANGE_ANGLES
+    ? [...existing.slice(0, CELL_RANGE_ANGLES)]
+    : [...captured, ...captured]; // first corner saved: degenerate range
+  for (let s = 0; s < SERVO_COUNT; s++)
+    range[calibrateCorner.value * SERVO_COUNT + s] = captured[s]!;
   try {
-    await arm.send.savePose(calibrateCell.value, pose);
-    calibSavedPoses.value = { ...calibSavedPoses.value, [calibrateCell.value]: pose };
+    await arm.send.savePose(cell, range);
+    calibSavedPoses.value = { ...calibSavedPoses.value, [cell]: range };
     schedulePosesSync();
   }
   catch (error: unknown) {
     armError.value = error instanceof Error ? error.message : String(error);
   }
+}
+
+/**
+ * Build the absolute XYZ pose list for one word's cell visit: every visited
+ * cell becomes one [x,y,z] triple, each coordinate a fresh uniform random
+ * inside that cell's calibrated corner-A/corner-B range. Returns null if any
+ * cell is not yet calibrated as a 6-angle range (fall back to the legacy
+ * fixed-pose play in that case).
+ *
+ * Inter-word pauses are inserted as { kind: "pause" } queue entries; the
+ * firmware parks at rest between every pair of words, so a pause entry is
+ * only emitted between two words, never before the first or after the last.
+ */
+function wordToPoseList(cells: number[]): number[] | null {
+  const poses: number[] = [];
+  for (const cell of cells) {
+    const pose = randomPoseInCellRange(cell);
+    if (!pose)
+      return null;
+    poses.push(...pose);
+  }
+  return poses;
+}
+
+/**
+ * Deliberate flub style A: swipe a bogus "word" of unrelated random tiles
+ * (2..4 cells short, no repeats). It must not contain the real word and is
+ * played as its own move so the game reads it as a mistyped try.
+ */
+function randomBogusSwipe(exclude: Set<number>): number[] | null {
+  const len = randInt(2, 4);
+  const cells: number[] = [];
+  const used = new Set<number>(exclude);
+  while (cells.length < len) {
+    const cell = randInt(0, CELL_COUNT - 1);
+    if (used.has(cell))
+      continue;
+    used.add(cell);
+    cells.push(cell);
+  }
+  return cells;
+}
+
+/**
+ * Deliberate flub style B: play the real word but, after a random early
+ * letter, insert one wrong adjacent tile (a fat-finger), immediately swipe
+ * back to unselect it, then resume the real word. Returns the full cell list
+ * for the flubbed attempt; pairs in/out of the wrong tile cancel out.
+ */
+function withFatFingerBacktrack(cells: number[]): number[] {
+  if (cells.length < 3)
+    return [...cells];
+  // Flub after letter 1..len-2 so the word visibly starts right, goes wrong,
+  // and still completes.
+  const flubAfter = randInt(1, cells.length - 2);
+  const rightCell = cells[flubAfter]!;
+  const prevRow = Math.floor(rightCell / 4);
+  const prevCol = rightCell % 4;
+  // Any adjacent tile that isn't already used in the word works as the wrong
+  // pick; it must be adjacent to the letter just played (a believable slip).
+  const candidates: number[] = [];
+  const used = new Set(cells);
+  for (let dr = -1; dr <= 1; dr++) {
+    for (let dc = -1; dc <= 1; dc++) {
+      if (!dr && !dc)
+        continue;
+      const r = prevRow + dr;
+      const c = prevCol + dc;
+      if (r < 0 || r > 3 || c < 0 || c > 3)
+        continue;
+      const cell = r * 4 + c;
+      if (!used.has(cell))
+        candidates.push(cell);
+    }
+  }
+  const wrong = candidates.length ? candidates[randInt(0, candidates.length - 1)]! : null;
+  if (wrong === null)
+    return [...cells];
+  // ...real prefix, wrong tile in, wrong tile back out, real word resumes.
+  return [...cells.slice(0, flubAfter + 1), wrong, rightCell, ...cells.slice(flubAfter + 1)];
 }
 
 function sendWordsToArm() {
@@ -396,11 +585,65 @@ function sendWordsToArm() {
   }
   armError.value = null;
   stopPlayback();
-  armSendQueue.push(...selectedWords.value.map((word, index) =>
-    [armMoveStepMs.value, ...withViaPoints(currentCellIndices(word, selectedWords.value.slice(0, index)))]));
+
+  // Every suggested word becomes one PLAY item; inter-word PAUSE items sit
+  // between them. Deliberate flubs are extra PLAY items inserted before the
+  // word they belong to, on the cadence rolled below.
+  const stepMs = speedPercentToStepMs(armSpeedPercent.value);
+  const cellMin = interTileMinMs.value;
+  const cellMax = interTileMaxMs.value;
+  if (!wordsUntilMistake)
+    wordsUntilMistake = randInt(MISTAKE_EVERY_MIN, MISTAKE_EVERY_MAX);
+
+  const items: ArmQueueItem[] = [];
+  const plannedWordCount = selectedWords.value.length;
+
+  selectedWords.value.forEach((word, index) => {
+    const cells = withViaPoints(currentCellIndices(word, selectedWords.value.slice(0, index)));
+
+    // Is THIS the word that gets flubbed? wordsUntilMistake counts REAL
+    // words, not flub items, so a flub doesn't push the counter around.
+    const flubThis = wordsUntilMistake <= 1;
+    let playCells = cells;
+    if (flubThis) {
+      const style = randInt(0, 1); // style A (bogus swipe) or B (fat-finger)
+      if (style === 0) {
+        const used = new Set(cells);
+        const bogus = randomBogusSwipe(used);
+        if (bogus) {
+          const poses = wordToPoseList(bogus);
+          if (poses) {
+            items.push({ kind: "word", stepMs, cellMinMs: cellMin, cellMaxMs: cellMax, curveDeg: CURVE_DEG, poses });
+            // The bogus swipe is its own attempt, then the pause a person
+            // takes after a mistyped try before starting the real word.
+            items.push({ kind: "pause", waitMs: randInt(interWordMinMs.value, interWordMaxMs.value) });
+          }
+        }
+      }
+      else {
+        playCells = withFatFingerBacktrack(cells);
+      }
+      wordsUntilMistake = randInt(MISTAKE_EVERY_MIN, MISTAKE_EVERY_MAX);
+    }
+    else {
+      wordsUntilMistake--;
+    }
+
+    const poses = wordToPoseList(playCells);
+    if (!poses) {
+      armError.value = "Uncalibrated cells in this word — recalibrate ranges for all 16 cells";
+      stopPlayback();
+      return;
+    }
+    items.push({ kind: "word", stepMs, cellMinMs: cellMin, cellMaxMs: cellMax, curveDeg: CURVE_DEG, poses });
+    if (index < plannedWordCount - 1)
+      items.push({ kind: "pause", waitMs: randInt(interWordMinMs.value, interWordMaxMs.value) });
+  });
+
+  armSendQueue.push(...items);
   armSending = true;
   playbackActive = true;
-  statusLine.value = `Sending ${armSendQueue.length} word${armSendQueue.length === 1 ? "" : "s"} to the arm…`;
+  statusLine.value = `Sending ${plannedWordCount} word${plannedWordCount === 1 ? "" : "s"} to the arm…`;
   void armSendNext();
 }
 
@@ -464,7 +707,18 @@ const settingsOpen = ref(false);
 const SETTINGS_COOKIE = "words-settings-v1";
 const COOKIE_MAX_AGE = "path=/; max-age=31536000; samesite=strict";
 
-type PersistedSettings = { suggestion: SuggestionMode; camera: boolean; armMoveStepMs?: number };
+type PersistedSettings = {
+  suggestion: SuggestionMode;
+  camera: boolean;
+  armSpeedPercent?: number;
+  interWordMinMs?: number;
+  interWordMaxMs?: number;
+  interTileMinMs?: number;
+  interTileMaxMs?: number;
+  // Legacy (v0.5.x): the raw ms/deg slider value. Migrated to a percent on
+  // read, then dropped on the next persist.
+  armMoveStepMs?: number;
+};
 
 const suggestionMode = ref<SuggestionMode>("score");
 const cameraWanted = ref(false);
@@ -480,13 +734,21 @@ function readSettingsCookie(): PersistedSettings | null {
       return null;
     const parsed = JSON.parse(decodeURIComponent(raw));
     const suggestion = parsed.suggestion === "longest" ? "longest" : "score";
-    const step = Number(parsed.armMoveStepMs);
     return {
       suggestion,
       camera: parsed.camera === true,
-      armMoveStepMs: Number.isFinite(step)
-        ? Math.min(ARM_STEP_MS_MAX, Math.max(ARM_STEP_MS_MIN, Math.round(step)))
-        : ARM_STEP_MS_DEFAULT,
+      armSpeedPercent: Number.isFinite(Number(parsed.armSpeedPercent))
+        ? Math.min(100, Math.max(0, Math.round(Number(parsed.armSpeedPercent))))
+        : undefined,
+      interWordMinMs: Number.isFinite(Number(parsed.interWordMinMs)) ? Math.max(ARM_WORD_DELAY_STEP_MS, Math.round(Number(parsed.interWordMinMs))) : undefined,
+      interWordMaxMs: Number.isFinite(Number(parsed.interWordMaxMs)) ? Math.max(ARM_WORD_DELAY_STEP_MS, Math.round(Number(parsed.interWordMaxMs))) : undefined,
+      interTileMinMs: Number.isFinite(Number(parsed.interTileMinMs))
+        ? Math.min(CELL_PAUSE_FIRMWARE_MAX, Math.max(CELL_PAUSE_FIRMWARE_MIN, Math.round(Number(parsed.interTileMinMs))))
+        : undefined,
+      interTileMaxMs: Number.isFinite(Number(parsed.interTileMaxMs))
+        ? Math.min(CELL_PAUSE_FIRMWARE_MAX, Math.max(CELL_PAUSE_FIRMWARE_MIN, Math.round(Number(parsed.interTileMaxMs))))
+        : undefined,
+      armMoveStepMs: Number.isFinite(Number(parsed.armMoveStepMs)) ? Math.round(Number(parsed.armMoveStepMs)) : undefined,
     };
   }
   catch {
@@ -498,18 +760,49 @@ function persistSettings() {
   const value = encodeURIComponent(JSON.stringify({
     suggestion: suggestionMode.value,
     camera: cameraWanted.value,
-    armMoveStepMs: armMoveStepMs.value,
-  } satisfies PersistedSettings));
+    armSpeedPercent: armSpeedPercent.value,
+    interWordMinMs: interWordMinMs.value,
+    interWordMaxMs: interWordMaxMs.value,
+    interTileMinMs: interTileMinMs.value,
+    interTileMaxMs: interTileMaxMs.value,
+  } satisfies Record<string, number | string | boolean>));
   document.cookie = `${SETTINGS_COOKIE}=${value}; ${COOKIE_MAX_AGE}`;
 }
 
 const wordToRemove = ref("");
 
-// Arm play-speed slider. Every change persists so the next word queue goes
-// out at this rate; the in-flight word (if any) keeps its own speed since
-// the firmware snapshots it per packet.
-function applyArmMoveStepMs(value: number) {
-  armMoveStepMs.value = value;
+// Arm play-speed slider (0..100%). Every change persists so the next word
+// queue goes out at this rate; the in-flight word (if any) keeps its own
+// speed since the firmware snapshots it per packet.
+function applyArmSpeedPercent(value: number) {
+  armSpeedPercent.value = Math.min(100, Math.max(0, Math.round(value)));
+  persistSettings();
+}
+
+// Humanizing timing bands. Each clamps min <= max so a stale slider pair
+// can't send an inverted band to the firmware.
+function applyInterWordMin(value: number) {
+  interWordMinMs.value = Math.max(ARM_WORD_DELAY_STEP_MS, Math.round(value));
+  if (interWordMaxMs.value < interWordMinMs.value)
+    interWordMaxMs.value = interWordMinMs.value;
+  persistSettings();
+}
+function applyInterWordMax(value: number) {
+  interWordMaxMs.value = Math.max(ARM_WORD_DELAY_STEP_MS, Math.round(value));
+  if (interWordMinMs.value > interWordMaxMs.value)
+    interWordMinMs.value = interWordMaxMs.value;
+  persistSettings();
+}
+function applyInterTileMin(value: number) {
+  interTileMinMs.value = Math.min(CELL_PAUSE_FIRMWARE_MAX, Math.max(CELL_PAUSE_FIRMWARE_MIN, Math.round(value)));
+  if (interTileMaxMs.value < interTileMinMs.value)
+    interTileMaxMs.value = interTileMinMs.value;
+  persistSettings();
+}
+function applyInterTileMax(value: number) {
+  interTileMaxMs.value = Math.min(CELL_PAUSE_FIRMWARE_MAX, Math.max(CELL_PAUSE_FIRMWARE_MIN, Math.round(value)));
+  if (interTileMinMs.value > interTileMaxMs.value)
+    interTileMinMs.value = interTileMaxMs.value;
   persistSettings();
 }
 
@@ -555,7 +848,23 @@ function solveCurrent(board: Tile[][]) {
   if (signature === lastSignature.value)
     return;
   lastSignature.value = signature;
-  selectedWords.value = suggestedWords(board, trie.value, suggestionMode.value).slice(0, 4);
+  selectedWords.value = pickRandomTopCombination(board, suggestionMode.value);
+}
+
+/**
+ * Humanized word selection: instead of always playing the single best
+ * scoring combination, ask the solver for its top 3 DISTINCT playable
+ * combinations and pick one uniformly at random per board lock. A person
+ * does not find the optimal play every game; cycling the top few keeps the
+ * play pattern from being a fingerprint.
+ */
+function pickRandomTopCombination(board: Tile[][], mode: SuggestionMode): ScoredWord[] {
+  if (!trie.value)
+    return [];
+  const combos = suggestedCombinations(board, trie.value, mode, 3);
+  if (!combos.length)
+    return [];
+  return combos[randInt(0, combos.length - 1)]!.slice(0, 4);
 }
 
 function applySuggestionMode(mode: SuggestionMode) {
@@ -563,7 +872,7 @@ function applySuggestionMode(mode: SuggestionMode) {
   persistSettings();
   if (!tiles.value || !trie.value)
     return;
-  selectedWords.value = suggestedWords(tiles.value, trie.value, mode).slice(0, 4);
+  selectedWords.value = pickRandomTopCombination(tiles.value, mode);
   if (frozen.value && selectedWords.value.length) {
     monitor = createWordChangeMonitor(tiles.value, selectedWords.value);
   }
@@ -948,7 +1257,23 @@ onMounted(async () => {
   const saved = readSettingsCookie();
   suggestionMode.value = saved?.suggestion ?? "score";
   cameraWanted.value = saved?.camera === true;
-  armMoveStepMs.value = saved?.armMoveStepMs ?? ARM_STEP_MS_DEFAULT;
+  // Speed: prefer the new 0..100% setting; fall back to migrating the legacy
+  // raw ms/deg value once, else the default.
+  if (saved?.armSpeedPercent !== undefined) {
+    armSpeedPercent.value = saved.armSpeedPercent;
+  }
+  else if (saved?.armMoveStepMs !== undefined) {
+    armSpeedPercent.value = stepMsToSpeedPercent(
+      Math.min(ARM_SPEED_SLOWEST_STEP_MS, Math.max(ARM_SPEED_FASTEST_STEP_MS, saved.armMoveStepMs)),
+    );
+  }
+  else {
+    armSpeedPercent.value = ARM_SPEED_DEFAULT_PERCENT;
+  }
+  interWordMinMs.value = saved?.interWordMinMs ?? INTER_WORD_DEFAULT_MIN;
+  interWordMaxMs.value = saved?.interWordMaxMs ?? INTER_WORD_DEFAULT_MAX;
+  interTileMinMs.value = saved?.interTileMinMs ?? INTER_TILE_DEFAULT_MIN;
+  interTileMaxMs.value = saved?.interTileMaxMs ?? INTER_TILE_DEFAULT_MAX;
   if (!cameraWanted.value) {
     statusLine.value = "Tap the camera button to start the camera";
   }
@@ -1019,7 +1344,9 @@ onUnmounted(() => {
 const servoNames = SERVO_NAMES;
 const cellCount = CELL_COUNT;
 const calibrateLabel = computed(() =>
-  calibrateCell.value === cellCount ? "rest spot" : `cell ${calibrateCell.value}`);
+  calibrateCell.value === cellCount
+    ? "rest spot"
+    : `cell ${calibrateCell.value} corner ${calibrateCorner.value === 0 ? "A" : "B"}`);
 </script>
 
 <template>
@@ -1098,21 +1425,79 @@ const calibrateLabel = computed(() =>
               Arm speed
             </p>
             <p class="mt-0.5 text-xs text-base-content/70">
-              Slew rate while a word plays. Faster finishes sooner; slower is gentler on the
-              servos.
+              Motor speed as a percent. Right is faster; a word in flight keeps its own
+              rate since the firmware snapshots it per word.
             </p>
             <div class="mt-1 flex items-center gap-2">
               <input
                 type="range"
                 class="range range-sm range-primary min-w-0 flex-1"
-                :min="ARM_STEP_MS_MAX"
-                :max="ARM_STEP_MS_MIN"
-                :step="5"
-                :value="armMoveStepMs"
+                min="0"
+                max="100"
+                step="1"
+                :value="armSpeedPercent"
                 aria-label="Arm move speed"
-                @input="applyArmMoveStepMs(Number(($event.target as HTMLInputElement).value))"
+                @input="applyArmSpeedPercent(Number(($event.target as HTMLInputElement).value))"
               >
-              <span class="w-12 shrink-0 text-right font-mono text-xs">{{ armMoveStepMs }}ms</span>
+              <span class="w-12 shrink-0 text-right font-mono text-xs">{{ armSpeedPercent }}%</span>
+            </div>
+            <div class="divider my-2" />
+            <p class="text-sm font-semibold">
+              Human timing
+            </p>
+            <p class="mt-0.5 text-xs text-base-content/70">
+              Random delay between successive words, and between letter tiles inside a word.
+              Each pause is a fresh uniform random inside its [min, max] band.
+            </p>
+            <div class="mt-1 space-y-1">
+              <div class="flex items-center gap-2">
+                <span class="w-24 shrink-0 text-xs">Word gap (ms)</span>
+                <input
+                  type="number"
+                  class="input input-xs w-16"
+                  :min="ARM_WORD_DELAY_STEP_MS"
+                  max="10000"
+                  step="50"
+                  :value="interWordMinMs"
+                  aria-label="Word gap min"
+                  @change="applyInterWordMin(Number(($event.target as HTMLInputElement).value))"
+                >
+                <span class="text-xs text-base-content/60">to</span>
+                <input
+                  type="number"
+                  class="input input-xs w-16"
+                  :min="ARM_WORD_DELAY_STEP_MS"
+                  max="10000"
+                  step="50"
+                  :value="interWordMaxMs"
+                  aria-label="Word gap max"
+                  @change="applyInterWordMax(Number(($event.target as HTMLInputElement).value))"
+                >
+              </div>
+              <div class="flex items-center gap-2">
+                <span class="w-24 shrink-0 text-xs">Tile gap (ms)</span>
+                <input
+                  type="number"
+                  class="input input-xs w-16"
+                  :min="CELL_PAUSE_FIRMWARE_MIN"
+                  :max="CELL_PAUSE_FIRMWARE_MAX"
+                  step="10"
+                  :value="interTileMinMs"
+                  aria-label="Tile gap min"
+                  @change="applyInterTileMin(Number(($event.target as HTMLInputElement).value))"
+                >
+                <span class="text-xs text-base-content/60">to</span>
+                <input
+                  type="number"
+                  class="input input-xs w-16"
+                  :min="CELL_PAUSE_FIRMWARE_MIN"
+                  :max="CELL_PAUSE_FIRMWARE_MAX"
+                  step="10"
+                  :value="interTileMaxMs"
+                  aria-label="Tile gap max"
+                  @change="applyInterTileMax(Number(($event.target as HTMLInputElement).value))"
+                >
+              </div>
             </div>
             <div class="divider my-2" />
             <p class="text-sm font-semibold">
@@ -1268,8 +1653,10 @@ const calibrateLabel = computed(() =>
           </button>
           <div v-if="calibrateOpen" class="space-y-2 px-3 pb-2 text-sm">
             <p class="text-xs text-base-content/70">
-              Jog the arm onto the center of one cell on the physical game board, capture its
-              servo angles, then save that pose for that cell. Repeat for all 16 cells. Poses
+              Each cell stores TWO corner poses that box its touch area; at play time the app
+              picks a fresh random point inside the box per visit, so the stylus never taps the
+              same spot twice. Pick a cell, choose corner A or B, jog onto that corner of the
+              cell, Capture, Save. Repeat for the other corner, then the next cell. Poses
               persist on the arm itself. Min/max set each axis's hard travel limits.
             </p>
             <div class="flex flex-wrap items-center gap-2">
@@ -1282,6 +1669,25 @@ const calibrateLabel = computed(() =>
                   Rest spot
                 </option>
               </select>
+              <template v-if="calibrateCell !== cellCount">
+                <label class="text-xs">Corner</label>
+                <div class="join">
+                  <button
+                    class="btn btn-xs join-item"
+                    :class="calibrateCorner === 0 ? 'btn-primary' : 'btn-ghost'"
+                    @click="calibrateCorner = 0"
+                  >
+                    A
+                  </button>
+                  <button
+                    class="btn btn-xs join-item"
+                    :class="calibrateCorner === 1 ? 'btn-primary' : 'btn-ghost'"
+                    @click="calibrateCorner = 1"
+                  >
+                    B
+                  </button>
+                </div>
+              </template>
               <label class="text-xs">Jog step</label>
               <div class="join">
                 <button

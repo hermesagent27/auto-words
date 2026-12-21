@@ -58,8 +58,19 @@
  *   [0x03][servo][delta] JOG  jog one servo by int8 degrees
  *   [0x04]             POSE   report the current commanded servo pose
  *   [0x05][cell]       GOTO   move to the saved pose for one cell (0..15)
- *   [0x06][cell][s0..s2] SAVE persist a three-servo pose for one cell
- *   [0x07]             LIST   report all 16 saved poses
+ *   [0x06][cell][s0..s5] SAVE persist the SIX-servo touch-range for one cell
+ *                              (corner A s0..s2, corner B s3..s5); the rest
+ *                              slot (16) keeps its three-angle rest pose
+ *   [0x07]             LIST   report all 16 saved ranges plus the rest pose
+ *   [0x0B][L][step][cMin][cMax][arc][x,y,z x L] WORD_HUMAN humanized play:
+ *                              L ABSOLUTE poses (the app already picked each
+ *                              one uniformly at random inside that cell's
+ *                              calibrated range), every move eased with a
+ *                              cubic in/out curve, a slight perpendicular
+ *                              bow of `arc` degrees (uint8 signed) added
+ *                              mid-move so no swipe is a straight line, and
+ *                              a fresh random inter-tile pause drawn from
+ *                              [cMin, cMax] ms per tile.
  *   [0x09][servo][deg] SET_MIN set the hard lower limit (deg) for one servo
  *   [0x0A][servo][deg] SET_MAX set the hard upper limit (deg) for one servo
  *   Servo index order on the wire: 0=X, 1=Z, 2=Y
@@ -69,7 +80,8 @@
  * Arm -> app (BLE notifications), each starts with 0xAA then a type byte:
  *   [0xAA][0x01]              DONE  finished the queued move
  *   [0xAA][0x04][s0..s2]      POSE  current commanded servo angles
- *   [0xAA][0x06][cell][s0..s2]      saved pose for one cell (16 per LIST)
+ *   [0xAA][0x06][cell][s0..sN]      saved range for one cell (6 bytes: corner
+ *                                   A+B) or rest pose (3 bytes, slot 16)
  *   [0xAA][0x02][locked]      REST LOCK state change (locked: 1, unlocked: 0)
  *   [0xAA][0x08][servo][min][max]   LIMITS hard angle limits for one servo
  */
@@ -96,14 +108,22 @@ static const uint8_t PIN_BUZZER   = 11;  // small buzzer
 // powers up dead-center and holds until the app sends a packet.
 static const uint8_t REST_POSE_DEG[SERVO_COUNT] = { 90, 90, 90 };
 
-// Hardcoded factory defaults for the 16 cell poses. These are placeholders -
-// recalibrate in the app and save to EEPROM; saved poses override these on
-// boot. Cell index = row * 4 + col, row 0 at the top of the words board.
-static const uint8_t FACTORY_POSES[16][SERVO_COUNT] = {
-  { 90, 90, 90 }, { 90, 90, 90 }, { 90, 90, 90 }, { 90, 90, 90 },
-  { 90, 90, 90 }, { 90, 90, 90 }, { 90, 90, 90 }, { 90, 90, 90 },
-  { 90, 90, 90 }, { 90, 90, 90 }, { 90, 90, 90 }, { 90, 90, 90 },
-  { 90, 90, 90 }, { 90, 90, 90 }, { 90, 90, 90 }, { 90, 90, 90 },
+// Hardcoded factory defaults for the 16 cell ranges. Each cell stores TWO
+// poses: corner A and corner B of that cell's touch area; PLAY picks a random
+// point inside the box they define per visit so the stylus never taps the
+// exact same spot twice. Factory corners are degenerate (A == B == center),
+// which preserves the old one-pose-per-cell behavior until Tristan real cal-
+// librates real corners. Cell index = row * 4 + col, row 0 at the top.
+static const uint8_t RANGE_ANGLES = 6;
+static const uint8_t FACTORY_RANGES[16][RANGE_ANGLES] = {
+  { 90, 90, 90, 90, 90, 90 }, { 90, 90, 90, 90, 90, 90 },
+  { 90, 90, 90, 90, 90, 90 }, { 90, 90, 90, 90, 90, 90 },
+  { 90, 90, 90, 90, 90, 90 }, { 90, 90, 90, 90, 90, 90 },
+  { 90, 90, 90, 90, 90, 90 }, { 90, 90, 90, 90, 90, 90 },
+  { 90, 90, 90, 90, 90, 90 }, { 90, 90, 90, 90, 90, 90 },
+  { 90, 90, 90, 90, 90, 90 }, { 90, 90, 90, 90, 90, 90 },
+  { 90, 90, 90, 90, 90, 90 }, { 90, 90, 90, 90, 90, 90 },
+  { 90, 90, 90, 90, 90, 90 }, { 90, 90, 90, 90, 90, 90 },
 };
 
 // Hard per-axis travel limits (app-settable, EEPROM-backed). Defaults are the
@@ -112,13 +132,18 @@ static const uint8_t LIMIT_MIN_DEFAULT = 0;
 static const uint8_t LIMIT_MAX_DEFAULT = 180;
 
 // Motion timing. MOVE_STEP_MS is the default interpolation tick (ms per
-// 1-degree step); WORD_TIMED can override it per word within
+// eased tick); WORD_TIMED/WORD_HUMAN can override it per word within
 // MOVE_STEP_MS_MIN..MAX so the app's speed slider can't demand a rate the
 // mechanics or the HM-10 link can't take.
 static const uint16_t MOVE_STEP_MS      = 20;  // interpolation tick, default
 static const uint16_t MOVE_STEP_MS_MIN  = 5;   // WORD_TIMED clamp floor
 static const uint16_t MOVE_STEP_MS_MAX  = 200; // WORD_TIMED clamp ceiling
-static const uint16_t INTER_CELL_MS     = 120; // pause after reaching a cell
+// Legacy constant-rate fallback (the old WORD / WORD_TIMED packets, and the
+// pause used by GOTO); human play uses the per-word random band below.
+static const uint16_t INTER_CELL_MS     = 120;
+// Humanized per-tile pause band, clamp limits for the app-sent [cMin,cMax].
+static const uint16_t CELL_PAUSE_MS_MIN = 20;
+static const uint16_t CELL_PAUSE_MS_MAX = 2000;
 static const uint16_t TAP_DWELL_MS      = 80;  // dwell at final touch of a cell
 static const uint16_t REST_TIMEOUT_MS   = 1500;
 
@@ -146,18 +171,21 @@ static const uint16_t JOG_KICK_MS = 50;
 // Button debounce.
 static const uint16_t BTN_DEBOUNCE_MS = 50;
 
-// EEPROM layout: magic byte, then 16 poses x 3 bytes, then the rest pose
-// (3 bytes + its own magic), then the per-axis min/max limit pairs.
+// EEPROM layout: magic byte, then 16 cell ranges x 6 bytes (corner A pose +
+// corner B pose each), then the rest pose (3 bytes + its own magic), then the
+// per-axis min/max limit pairs.
 // Bumped 0xA5 (5-servo arm) -> 0xA6 (4-servo stylus mod) -> 0xA7 (gantry
-// conversion, 3 axes + limits): every old save silently fails the magic check
-// and the cell/rest poses fall back to FACTORY_POSES / REST_POSE_DEG, and the
-// limits fall back to LIMIT_MIN/MAX_DEFAULT. RECALIBRATE AFTER FLASHING.
-static const uint8_t  EEPROM_MAGIC      = 0xA7;
+// conversion, 3 axes + limits) -> 0xA8 (cells store 2-pose ranges for
+// humanized jitter): every old save silently fails the magic check and the
+// cell ranges rest poses fall back to FACTORY_RANGES / REST_POSE_DEG, and
+// the limits fall back to LIMIT_MIN/MAX_DEFAULT. RECALIBRATE AFTER FLASHING.
+static const uint8_t  EEPROM_MAGIC      = 0xA8;
 static const uint16_t EEPROM_MAGIC_ADDR = 0;
 static const uint16_t EEPROM_POSE_BASE  = 1;
-// Rest pose (SERVO_COUNT bytes) follows the cell poses, with its own magic so
+// Rest pose (SERVO_COUNT bytes) follows the cell ranges, with its own magic so
 // EEPROMs without it fall back to REST_POSE_DEG.
-static const uint16_t EEPROM_REST_BASE  = EEPROM_POSE_BASE + 16 * SERVO_COUNT;
+static const uint16_t EEPROM_POSE_STRIDE = 6;  // 2 poses of 3 angles per cell
+static const uint16_t EEPROM_REST_BASE  = EEPROM_POSE_BASE + 16 * EEPROM_POSE_STRIDE;
 static const uint16_t EEPROM_REST_MAGIC_ADDR = EEPROM_REST_BASE + SERVO_COUNT;
 // Per-axis limits: SERVO_COUNT pairs [min, max], with their own magic.
 static const uint16_t EEPROM_LIMIT_BASE       = EEPROM_REST_MAGIC_ADDR + 1;
@@ -178,6 +206,7 @@ enum PacketType : uint8_t {
   PKT_SAVE = 0x06,
   PKT_LIST = 0x07,
   PKT_WORD_TIMED = 0x08,
+  PKT_WORD_HUMAN = 0x0B,
   PKT_SET_MIN = 0x09,
   PKT_SET_MAX = 0x0A,
 };
@@ -197,7 +226,7 @@ static const uint8_t REST_SLOT = CELL_COUNT;
 
 Servo servos[SERVO_COUNT];
 uint8_t currentPose[SERVO_COUNT];
-uint8_t cellPoses[CELL_COUNT][SERVO_COUNT];
+uint8_t cellRanges[CELL_COUNT][6];  // per cell: corner A (3) then corner B (3)
 uint8_t restPose[SERVO_COUNT];
 uint8_t servoMin[SERVO_COUNT];
 uint8_t servoMax[SERVO_COUNT];
@@ -266,16 +295,32 @@ void discardIncoming() {
   bufLen = 0;
 }
 
-// Coordinated move: every joint arrives at its target on the SAME tick, so a
-// 30-deg shoulder move and a 4-deg wrist move finish together instead of the
-// wrist parking early while the shoulder keeps swinging. Bresenham-style:
-// the joint with the largest delta drives the tick count (= maxDelta); every
-// other joint advances by round(delta * tick / maxDelta) each tick, which
-// spreads its steps evenly across the full move. Inrush stays bounded by the
-// 1-deg-per-tick cap on the dominant joint (the only inrush the rail sees is
-// one degree per tick on the biggest mover, same as the old naive all-at-once
-// path but without joints finishing at different times).
-void moveToPose(const uint8_t* pose) {
+// Cubic ease-in-out on a 0..512 fixed-point t. Human motion accelerates out
+// of a stop and decelerates into the next stop; a constant-velocity (linear)
+// drag is the bot tell. With T=512: e(t) = 4t^2 for t<256, else
+// 512-2(512-t)^2; returns 0..512.
+uint16_t easeInOut512(uint16_t t) {
+  uint32_t x = t;
+  if (x < 256) return (uint16_t)((4 * x * x) >> 9);
+  uint32_t y = 512 - x;
+  return (uint16_t)(512 - ((2 * y * y) >> 9));
+}
+
+// Plane-joint index the bow deflects. 0 here is X on the gantry (side-to-side
+// bow while dragging fore-aft reads as hand tremor, not a rail move); Y and Z
+// moves keep a straight line so lift-off and drop-in stay square. Must be
+// declared before moveToAbsolute uses it.
+static const uint8_t PLANE_BOW_SERVO = 0;
+
+// Coordinated eased move with an optional curve bow. Every joint still starts
+// and ends on the SAME tick (a 30-deg X move and a 4-deg Z move finish
+// together), but per-tick progress runs through easeInOut512 so the stylus
+// eases out of each tile and into the next instead of stepping at constant
+// velocity. curveDeg adds a slight perpendicular deflection (a parabola
+// peaking mid-move) to the two plane joints so no swipe is a straight line.
+// Inrush stays bounded because the eased slope peaks at 2 deg/tick on the
+// dominant joint only for one tick near mid-move.
+void moveToAbsolute(const uint8_t* pose, int8_t curveDeg) {
   uint8_t start[SERVO_COUNT];
   uint8_t maxDelta = 0;
   for (uint8_t i = 0; i < SERVO_COUNT; i++) {
@@ -287,12 +332,17 @@ void moveToPose(const uint8_t* pose) {
 
   // tick counters are 1-based so the final tick lands exactly on pose[].
   for (uint8_t t = 1; t <= maxDelta; t++) {
+    // Eased progress of the WHOLE move, 0..512 fixed point.
+    uint16_t eased = easeInOut512((uint16_t)(((uint32_t)t << 9) / maxDelta));
+    // Parabolic bow peaks at 1.0 mid-move, 0 at both ends: 4t(1-t), 0..256 fp.
+    uint16_t bowFp = (uint16_t)(((uint32_t)t * (maxDelta - t) * 1024UL)
+                                / ((uint32_t)maxDelta * maxDelta));
+    int16_t bow = (int16_t)((curveDeg * (int32_t)bowFp) >> 8);
     for (uint8_t i = 0; i < SERVO_COUNT; i++) {
       int16_t delta = (int16_t)pose[i] - (int16_t)start[i];
-      // (delta * t) / maxDelta, rounded toward zero is fine because we clamp
-      // the running currentPose within [start, pose] below.
-      int16_t stepped = (int16_t)((delta * (int16_t)t) / (int16_t)maxDelta);
-      int16_t next = (int16_t)start[i] + stepped;
+      // eased/512 replaces the old linear t/maxDelta fraction.
+      int16_t stepped = (int16_t)(((int32_t)delta * eased) >> 9);
+      int16_t next = (int16_t)start[i] + stepped + (i == PLANE_BOW_SERVO && curveDeg ? bow : 0);
       if (delta > 0 && next > (int16_t)pose[i]) next = (int16_t)pose[i];
       if (delta < 0 && next < (int16_t)pose[i]) next = (int16_t)pose[i];
       if ((uint8_t)next != currentPose[i]) {
@@ -342,10 +392,12 @@ void notifyPose() {
 }
 
 void notifyPoseEntry(uint8_t cell) {
-  uint8_t msg[3 + SERVO_COUNT] = { NOTIFY_MAGIC, NOTIFY_POSE_ENTRY, cell };
-  const uint8_t* pose = (cell == REST_SLOT) ? restPose : cellPoses[cell];
-  for (uint8_t i = 0; i < SERVO_COUNT; i++) msg[3 + i] = pose[i];
-  notifyBytes(msg, sizeof(msg));
+  // Cells report the full 6-angle (corner A + corner B) range; rest reports 3.
+  uint8_t count = (cell == REST_SLOT) ? SERVO_COUNT : RANGE_ANGLES;
+  uint8_t msg[3 + RANGE_ANGLES] = { NOTIFY_MAGIC, NOTIFY_POSE_ENTRY, cell };
+  const uint8_t* pose = (cell == REST_SLOT) ? restPose : cellRanges[cell];
+  for (uint8_t i = 0; i < count; i++) msg[3 + i] = pose[i];
+  notifyBytes(msg, 3 + count);
 }
 
 // ---------------------------------------------------------------------------
@@ -356,12 +408,12 @@ void loadPosesFromEeprom() {
     restPose[s] = restSaved ? min(EEPROM.read(EEPROM_REST_BASE + s), (uint8_t)180) : REST_POSE_DEG[s];
   if (EEPROM.read(EEPROM_MAGIC_ADDR) != EEPROM_MAGIC) {
     for (uint8_t c = 0; c < CELL_COUNT; c++)
-      for (uint8_t s = 0; s < SERVO_COUNT; s++)
-        cellPoses[c][s] = FACTORY_POSES[c][s];
+      for (uint8_t s = 0; s < RANGE_ANGLES; s++)
+        cellRanges[c][s] = FACTORY_RANGES[c][s];
   } else {
     for (uint8_t c = 0; c < CELL_COUNT; c++)
-      for (uint8_t s = 0; s < SERVO_COUNT; s++)
-        cellPoses[c][s] = min(EEPROM.read(EEPROM_POSE_BASE + c * SERVO_COUNT + s), (uint8_t)180);
+      for (uint8_t s = 0; s < RANGE_ANGLES; s++)
+        cellRanges[c][s] = min(EEPROM.read(EEPROM_POSE_BASE + c * EEPROM_POSE_STRIDE + s), (uint8_t)180);
   }
   bool limitsSaved = EEPROM.read(EEPROM_LIMIT_MAGIC_ADDR) == EEPROM_MAGIC;
   for (uint8_t s = 0; s < SERVO_COUNT; s++) {
@@ -376,8 +428,8 @@ void loadPosesFromEeprom() {
 void savePosesToEeprom() {
   EEPROM.write(EEPROM_MAGIC_ADDR, EEPROM_MAGIC);
   for (uint8_t c = 0; c < CELL_COUNT; c++)
-    for (uint8_t s = 0; s < SERVO_COUNT; s++)
-      EEPROM.write(EEPROM_POSE_BASE + c * SERVO_COUNT + s, cellPoses[c][s]);
+    for (uint8_t s = 0; s < RANGE_ANGLES; s++)
+      EEPROM.write(EEPROM_POSE_BASE + c * EEPROM_POSE_STRIDE + s, cellRanges[c][s]);
 }
 
 void saveRestToEeprom() {
@@ -393,15 +445,19 @@ void saveLimitToEeprom(uint8_t servo) {
 }
 
 void goToRest() {
-  moveToPose(restPose);
+  moveToAbsolute(restPose, 0);
 }
 
 void goToCell(uint8_t cell) {
   if (cell == REST_SLOT) { goToRest(); return; }
   if (cell >= CELL_COUNT) return;
-  moveToPose(cellPoses[cell]);
+  // GOTO targets the range's corner A (the "canonical" point under a
+  // one-pose mental model); jittered PLAY moves use both corners.
+  moveToAbsolute(cellRanges[cell], 0);
 }
 
+// playWord: legacy cell-index path (WORD, WORD_TIMED). Cells play through
+// corner A without jitter; humanized play goes through playWordHuman below.
 void playWord(const uint8_t* cells, uint8_t count, uint16_t stepMs) {
   // Snapshot per-word timing: a slider change mid-word mustn't alter the
   // in-flight rate, and word moves run at the per-word step delay.
@@ -416,6 +472,43 @@ void playWord(const uint8_t* cells, uint8_t count, uint16_t stepMs) {
     if (cell >= CELL_COUNT) continue;
     goToCell(cell);
     delay(INTER_CELL_MS);
+  }
+  delay(TAP_DWELL_MS);
+  goToRest();
+  moveStepMs = savedStepMs;
+  notifyDone();
+}
+
+// playWordHuman: WORD_HUMAN. The app already turned each cell visit into an
+// absolute XYZ pose (a uniform-random point inside that cell's calibrated
+// corner-A/corner-B box), so this plays a list of poses; the human layer the
+// firmware adds on top is the eased per-tick motion, a slight perpendicular
+// bow (curve, signed degrees) on every segment so no swipe is a straight
+// line, and a fresh uniform-random inter-tile pause inside [cellMinMs,
+// cellMaxMs] drawn per tile. Random runs off a seed the app never controls
+// (ISR jitter on an unconnected analog pin).
+uint16_t randRange(uint16_t lo, uint16_t hi) {
+  if (lo > hi) { uint16_t t = lo; lo = hi; hi = t; }
+  if (lo < CELL_PAUSE_MS_MIN) lo = CELL_PAUSE_MS_MIN;
+  if (hi > CELL_PAUSE_MS_MAX) hi = CELL_PAUSE_MS_MAX;
+  if (lo >= hi) return lo;
+  return lo + (uint16_t)(random((long)(hi - lo + 1)));
+}
+
+void playWordHuman(const uint8_t* poses, uint8_t count, uint16_t stepMs,
+                   uint16_t cellMinMs, uint16_t cellMaxMs, int8_t curveDeg) {
+  uint16_t savedStepMs = moveStepMs;
+  moveStepMs = clampMoveStepMs(stepMs);
+
+  if (!count) { moveStepMs = savedStepMs; notifyDone(); return; }
+  for (uint8_t i = 0; i < count; i++) {
+    if (restLocked) { goToRest(); moveStepMs = savedStepMs; notifyDone(); return; }
+    // Alternate the bow sign every segment so the path weaves instead of
+    // corkscrewing in one direction.
+    int8_t bowHere = (i & 1) ? curveDeg : -curveDeg;
+    moveToAbsolute(poses + (uint16_t)i * SERVO_COUNT, bowHere);
+    if (i + 1 < count)
+      delay(randRange(cellMinMs, cellMaxMs));
   }
   delay(TAP_DWELL_MS);
   goToRest();
@@ -440,7 +533,10 @@ uint8_t expectedPacketLen() {
     case PKT_LIST: return 1;
     case PKT_JOG:  return 3;
     case PKT_GOTO: return 2;
-    case PKT_SAVE: return 2 + SERVO_COUNT;
+    case PKT_SAVE:
+      // Cells carry a 6-angle (2-corner) range; the rest slot keeps 3.
+      if (bufLen < 2) return 0;
+      return (buf[1] == REST_SLOT) ? (uint8_t)(2 + SERVO_COUNT) : (uint8_t)(2 + RANGE_ANGLES);
     case PKT_SET_MIN:
     case PKT_SET_MAX: return 3;
     case PKT_WORD:
@@ -450,6 +546,11 @@ uint8_t expectedPacketLen() {
       if (bufLen < 2) return 0;
       // stepMs byte + L cell indices must still fit the buffer.
       return (buf[1] > sizeof(buf) - 3) ? 0 : (uint8_t)(3 + buf[1]);
+    case PKT_WORD_HUMAN:
+      if (bufLen < 2) return 0;
+      // 5-byte header (L, stepMs, cellMin, cellMax, curve) + 3 bytes per pose.
+      if (buf[1] > 16) return 0;
+      return (uint8_t)(5 + buf[1] * SERVO_COUNT);
     default: return 0;
   }
 }
@@ -467,9 +568,9 @@ void handleByte(uint8_t b) {
 
   uint8_t need = expectedPacketLen();
   if (need == 0) {
-    // Unknown opcode or oversize WORD: drop. A WORD header still waiting for
-    // its length byte is the only case that keeps buffering.
-    if ((type == PKT_WORD || type == PKT_WORD_TIMED) && bufLen < 2) return;
+    // Unknown opcode or oversize WORD: drop. A WORD-family header still
+    // waiting for its length byte keeps buffering.
+    if ((type == PKT_WORD || type == PKT_WORD_TIMED || type == PKT_WORD_HUMAN) && bufLen < 2) return;
     bufLen = 0;
     return;
   }
@@ -486,13 +587,17 @@ void handleByte(uint8_t b) {
   // Reject malformed payloads outright rather than acting on garbage.
   if (type == PKT_SAVE) {
     bool ok = buf[1] <= REST_SLOT;
-    for (uint8_t s = 0; s < SERVO_COUNT; s++) ok = ok && buf[2 + s] <= 180;
+    uint8_t angles = (buf[1] == REST_SLOT) ? SERVO_COUNT : RANGE_ANGLES;
+    for (uint8_t s = 0; s < angles; s++) ok = ok && buf[2 + s] <= 180;
     if (!ok) { bufLen = 0; return; }
   }
 
   switch (type) {
     case PKT_WORD: playWord(buf + 2, buf[1], MOVE_STEP_MS); break;
     case PKT_WORD_TIMED: playWord(buf + 3, buf[1], buf[2]); break;
+    case PKT_WORD_HUMAN:
+      playWordHuman(buf + 6, buf[1], buf[2], buf[3], buf[4], (int8_t)buf[5]);
+      break;
     case PKT_REST: goToRest(); notifyDone(); break;
     case PKT_JOG: {
       uint8_t servo = buf[1];
@@ -529,8 +634,8 @@ void handleByte(uint8_t b) {
         saveRestToEeprom();
         notifyPoseEntry(cell);
       } else if (cell < CELL_COUNT) {
-        for (uint8_t s = 0; s < SERVO_COUNT; s++)
-          cellPoses[cell][s] = buf[2 + s];
+        for (uint8_t s = 0; s < RANGE_ANGLES; s++)
+          cellRanges[cell][s] = buf[2 + s];
         savePosesToEeprom();
         notifyPoseEntry(cell);
       }
@@ -579,6 +684,10 @@ void beep() {
 void setup() {
   pinMode(PIN_BTN_REST, INPUT_PULLUP);
   pinMode(PIN_BUZZER, OUTPUT);
+
+  // Seed the human-random pool off an unconnected analog pin so boot-to-boot
+  // timing jitter makes the inter-tile pauses and curve signs non-repeatable.
+  randomSeed(analogRead(A3));
 
   Serial.begin(BLE_BAUD);
   if (USB_DEBUG) Serial.begin(USB_BAUD);  // only valid with BLE unplugged

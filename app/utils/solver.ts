@@ -360,6 +360,153 @@ export function suggestedWords(tiles: Tile[][], trie: Trie, mode: SuggestionMode
 }
 
 /**
+ * The K best DISTINCT playable word combinations for the board, each already
+ * in gravity-safe play order. Runs the same search as selectNonOverlappingWords
+ * but collects every ordering-complete combination it ever ranked as "best
+ * so far", deduped on the word SET (two orderings of the same words are the
+ * same combination — their play order is deterministic via orderForPlay) and
+ * ranked with the mode's isBetter comparator.
+ *
+ * auto-words picks one of these uniformly at random per board lock so the
+ * gantry doesn't play the optimal combination every game. The words upstream
+ * uses suggestedWords and is unaffected.
+ */
+export function suggestedCombinations(tiles: Tile[][], trie: Trie, mode: SuggestionMode = "score", count = 3): ScoredWord[][] {
+  const paths = findWordPaths(tiles, trie);
+  if (!paths.length)
+    return [];
+
+  const SCORING_CANDIDATES = 40;
+  const rankedCandidates = [...paths].sort((a, b) =>
+    b.score - a.score || b.word.length - a.word.length || a.word.localeCompare(b.word));
+  const candidates: { mask: number; word: ScoredWord }[] = [];
+  for (const word of rankedCandidates.slice(0, SCORING_CANDIDATES)) {
+    const mask = word.path.reduce((bits, step) => bits | (1 << (step.row * 4 + step.col)), 0);
+    candidates.push({ mask, word });
+  }
+
+  function topDown(a: ScoredWord, b: ScoredWord): number {
+    const aRows = a.path.reduce((sum, step) => sum + step.row, 0);
+    const bRows = b.path.reduce((sum, step) => sum + step.row, 0);
+    return aRows * b.path.length - bRows * a.path.length
+      || b.score - a.score
+      || b.word.length - a.word.length
+      || a.word.localeCompare(b.word);
+  }
+
+  function playable(word: ScoredWord, removed: number): boolean {
+    const fallen = word.path.map(({ row, col }) => {
+      let destination = row;
+      for (let below = row + 1; below < 4; below++) {
+        if (removed & (1 << (below * 4 + col)))
+          destination++;
+      }
+      return { row: destination, col };
+    });
+    for (let i = 1; i < fallen.length; i++) {
+      if (Math.abs(fallen[i]!.row - fallen[i - 1]!.row) > 1
+        || Math.abs(fallen[i]!.col - fallen[i - 1]!.col) > 1) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function orderForPlay(words: ScoredWord[]): ScoredWord[] {
+    const order = words.map((word, index) => ({
+      index,
+      mask: word.path.reduce((bits, step) => bits | (1 << (step.row * 4 + step.col)), 0),
+      word,
+    })).sort((a, b) => mode === "longest"
+      ? b.word.word.length - a.word.word.length || b.word.score - a.word.score || topDown(a.word, b.word)
+      : b.word.score - a.word.score || b.word.word.length - a.word.word.length || topDown(a.word, b.word));
+    const memo = new Map<number, ScoredWord[] | null>();
+    function findOrder(remaining: number, removed: number): ScoredWord[] | null {
+      if (!remaining)
+        return [];
+      if (memo.has(remaining))
+        return memo.get(remaining)!;
+      for (const candidate of order) {
+        const bit = 1 << candidate.index;
+        if (!(remaining & bit) || !playable(candidate.word, removed))
+          continue;
+        const rest = findOrder(remaining ^ bit, removed | candidate.mask);
+        if (rest) {
+          const result = [candidate.word, ...rest];
+          memo.set(remaining, result);
+          return result;
+        }
+      }
+      memo.set(remaining, null);
+      return null;
+    }
+    return findOrder((1 << words.length) - 1, 0) ?? [];
+  }
+
+  function isBetter(candidate: ScoredWord[], current: ScoredWord[]): boolean {
+    const candidateTotal = candidate.reduce((sum, word) => sum + word.score, 0);
+    const currentTotal = current.reduce((sum, word) => sum + word.score, 0);
+    const candidateProfile = wordLengthProfile(candidate);
+    const currentProfile = wordLengthProfile(current);
+    if (mode === "longest") {
+      for (let i = 0; i < Math.min(candidateProfile.length, currentProfile.length); i++) {
+        const lengthDifference = candidateProfile[i]!.length - currentProfile[i]!.length;
+        if (lengthDifference)
+          return lengthDifference > 0;
+      }
+      if (candidateProfile.length !== currentProfile.length)
+        return candidateProfile.length > currentProfile.length;
+      if (candidateTotal !== currentTotal)
+        return candidateTotal > currentTotal;
+    }
+    else {
+      if (candidateTotal !== currentTotal)
+        return candidateTotal > currentTotal;
+      for (let i = 0; i < Math.min(candidateProfile.length, currentProfile.length); i++) {
+        const lengthDifference = candidateProfile[i]!.length - currentProfile[i]!.length;
+        if (lengthDifference)
+          return lengthDifference > 0;
+      }
+      if (candidateProfile.length !== currentProfile.length)
+        return candidateProfile.length > currentProfile.length;
+    }
+    for (let i = 0; i < candidateProfile.length; i++) {
+      const difference = candidateProfile[i]!.localeCompare(currentProfile[i]!);
+      if (difference)
+        return difference < 0;
+    }
+    return false;
+  }
+
+  const collected: { ordered: ScoredWord[]; key: string }[] = [];
+  const seenKeys = new Set<string>();
+  function choose(start: number, available: number, used: Set<string>, selected: ScoredWord[]): void {
+    const ordered = orderForPlay(selected);
+    if (ordered.length) {
+      const key = ordered.map(word => word.word).join("");
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        collected.push({ ordered, key });
+      }
+    }
+    for (let index = start; index < candidates.length; index++) {
+      const candidate = candidates[index]!;
+      if ((candidate.mask & available) !== candidate.mask || used.has(candidate.word.word))
+        continue;
+      used.add(candidate.word.word);
+      choose(index + 1, available ^ candidate.mask, used, [...selected, candidate.word]);
+      used.delete(candidate.word.word);
+    }
+  }
+  choose(0, 0xFFFF, new Set<string>(), []);
+
+  return collected
+    .sort((a, b) => isBetter(a.ordered, b.ordered) ? -1 : isBetter(b.ordered, a.ordered) ? 1 : a.key.localeCompare(b.key))
+    .slice(0, count)
+    .map(entry => entry.ordered);
+}
+
+/**
  * Convenience: pick the single best word.
  */
 export function bestWord(tiles: Tile[][], trie: Trie): ScoredWord | null {
