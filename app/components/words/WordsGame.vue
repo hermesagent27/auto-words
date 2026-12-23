@@ -182,88 +182,6 @@ function loadPersistedArmPoses(): Promise<void> {
   return posesLoadPromise;
 }
 
-// Write any GitHub-persisted pose the arm doesn't already hold into its EEPROM.
-async function pushPersistedPosesToArm() {
-  for (const [key, pose] of Object.entries(persistedPoses)) {
-    const cell = Number(key);
-    const reported = armReportedPoses[cell];
-    if (reported && reported.length === pose.length && reported.every((v, i) => v === pose[i]))
-      continue;
-    await arm.send.savePose(cell, pose);
-    await new Promise(resolve => setTimeout(resolve, 60));
-  }
-}
-
-function schedulePosesSync() {
-  if (!posesLoaded)
-    return;
-  if (posesSyncTimer !== null)
-    clearTimeout(posesSyncTimer);
-  posesSyncTimer = setTimeout(() => {
-    posesSyncTimer = null;
-    void syncArmPoses();
-  }, 1500);
-}
-
-async function syncArmPoses() {
-  if (posesSyncInFlight) {
-    posesSyncPending = true;
-    return;
-  }
-  posesSyncInFlight = true;
-  try {
-    await $fetch("/api/arm/poses", { method: "POST", body: { poses: calibSavedPoses.value } });
-  }
-  catch (error: unknown) {
-    armError.value = error instanceof Error ? error.message : String(error);
-  }
-  finally {
-    posesSyncInFlight = false;
-    if (posesSyncPending) {
-      posesSyncPending = false;
-      schedulePosesSync();
-    }
-  }
-}
-
-function currentCellIndices(word: ScoredWord, previous: ScoredWord[]): number[] {
-  return predictPathPosition(word.path, previous.map(p => p.path))
-    .map(step => step.row * 4 + step.col);
-}
-
-/**
- * Insert intermediate cell stops between far-apart cells so the miniArm's
- * stylus doesn't arc upward and lift off the screen during long joint-space
- * moves. The firmware plays every cell it's handed, so these via-points act
- * as low-altitude waypoints without any firmware change.
- *
- * Threshold: a Manhattan distance of 3 or more steps on the 4x4 grid gets a
- * midpoint. (Rows and cols are both 0..3, so max possible distance is 6.)
- */
-function withViaPoints(cells: number[]): number[] {
-  if (cells.length < 2)
-    return [...cells];
-  const result: number[] = [];
-  for (let i = 0; i < cells.length; i++) {
-    if (i > 0) {
-      const prev = cells[i - 1]!;
-      const curr = cells[i]!;
-      const prevRow = Math.floor(prev / 4);
-      const prevCol = prev % 4;
-      const currRow = Math.floor(curr / 4);
-      const currCol = curr % 4;
-      const manhattan = Math.abs(prevRow - currRow) + Math.abs(prevCol - currCol);
-      if (manhattan > 2) {
-        const midRow = Math.round((prevRow + currRow) / 2);
-        const midCol = Math.round((prevCol + currCol) / 2);
-        result.push(midRow * 4 + midCol);
-      }
-    }
-    result.push(cells[i]!);
-  }
-  return result;
-}
-
 const arm = createArmBle({
   onStatus: (status) => {
     armStatus.value = status;
@@ -342,6 +260,88 @@ async function armSendNext(): Promise<void> {
     armError.value = error instanceof Error ? error.message : String(error);
     armSending = false;
     finishPlayback();
+  }
+}
+
+function currentCellIndices(word: ScoredWord, previous: ScoredWord[]): number[] {
+  return predictPathPosition(word.path, previous.map(p => p.path))
+    .map(step => step.row * 4 + step.col);
+}
+
+/**
+ * Insert intermediate cell stops between far-apart cells so the miniArm's
+ * stylus doesn't arc upward and lift off the screen during long joint-space
+ * moves. The firmware plays every cell it's handed, so these via-points act
+ * as low-altitude waypoints without any firmware change.
+ *
+ * Threshold: a Manhattan distance of 3 or more steps on the 4x4 grid gets a
+ * midpoint. (Rows and cols are both 0..3, so max possible distance is 6.)
+ */
+function withViaPoints(cells: number[]): number[] {
+  if (cells.length < 2)
+    return [...cells];
+  const result: number[] = [];
+  for (let i = 0; i < cells.length; i++) {
+    if (i > 0) {
+      const prev = cells[i - 1]!;
+      const curr = cells[i]!;
+      const prevRow = Math.floor(prev / 4);
+      const prevCol = prev % 4;
+      const currRow = Math.floor(curr / 4);
+      const currCol = curr % 4;
+      const manhattan = Math.abs(prevRow - currRow) + Math.abs(prevCol - currCol);
+      if (manhattan > 2) {
+        const midRow = Math.round((prevRow + currRow) / 2);
+        const midCol = Math.round((prevCol + currCol) / 2);
+        result.push(midRow * 4 + midCol);
+      }
+    }
+    result.push(cells[i]!);
+  }
+  return result;
+}
+
+// Write any GitHub-persisted pose the arm doesn't already hold into its EEPROM.
+async function pushPersistedPosesToArm() {
+  for (const [key, pose] of Object.entries(persistedPoses)) {
+    const cell = Number(key);
+    const reported = armReportedPoses[cell];
+    if (reported && reported.length === pose.length && reported.every((v, i) => v === pose[i]))
+      continue;
+    await arm.send.savePose(cell, pose);
+    await new Promise(resolve => setTimeout(resolve, 60));
+  }
+}
+
+function schedulePosesSync() {
+  if (!posesLoaded)
+    return;
+  if (posesSyncTimer !== null)
+    clearTimeout(posesSyncTimer);
+  posesSyncTimer = setTimeout(() => {
+    posesSyncTimer = null;
+    void syncArmPoses();
+  }, 1500);
+}
+
+async function syncArmPoses() {
+  if (posesSyncInFlight) {
+    posesSyncPending = true;
+    return;
+  }
+  posesSyncInFlight = true;
+  try {
+    await $fetch("/api/arm/poses", { method: "POST", body: { poses: calibSavedPoses.value } });
+  }
+  catch (error: unknown) {
+    armError.value = error instanceof Error ? error.message : String(error);
+  }
+  finally {
+    posesSyncInFlight = false;
+    if (posesSyncPending) {
+      posesSyncPending = false;
+      schedulePosesSync();
+    }
   }
 }
 
