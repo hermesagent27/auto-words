@@ -9,8 +9,11 @@ import { createBoardConsensus, createWordChangeMonitor, currentConfirmedBoard, h
 import { predictPathPosition, suggestedCombinations } from "~/utils/solver";
 
 // Servo display labels; the atmega's servo indices 0..2 are the gantry axes
-// X, Z, Y. The miniArm's base/shoulder/elbow/wrist joints are gone.
+// X, Z, Y (wire order). The miniArm's base/shoulder/elbow/wrist joints are gone.
 const SERVO_NAMES = ["X", "Z", "Y"];
+// Calibrate panel renders rows in X, Y, Z order; wire order stays X, Z, Y.
+// Each entry is the wire servo index for that row.
+const SERVO_DISPLAY_ORDER: readonly number[] = [0, 2, 1];
 
 const { trie, error: dictionaryError, load: loadWords, remove: removeWord } = useWordList();
 const { videoEl, canvasEl, ready: cameraReady, error: cameraError, start: startCamera, stop: stopCamera, captureFrame } = useCamera();
@@ -1342,11 +1345,12 @@ onUnmounted(() => {
 });
 
 const servoNames = SERVO_NAMES;
+const servoDisplayOrder = SERVO_DISPLAY_ORDER;
 const cellCount = CELL_COUNT;
 const calibrateLabel = computed(() =>
   calibrateCell.value === cellCount
     ? "rest spot"
-    : `cell ${calibrateCell.value} corner ${calibrateCorner.value === 0 ? "A" : "B"}`);
+    : `cell ${calibrateCell.value + 1} corner ${calibrateCorner.value === 0 ? "A" : "B"}`);
 </script>
 
 <template>
@@ -1663,7 +1667,7 @@ const calibrateLabel = computed(() =>
               <label class="text-xs">Cell</label>
               <select v-model.number="calibrateCell" class="select select-sm select-bordered">
                 <option v-for="i in cellCount" :key="i - 1" :value="(i - 1)">
-                  {{ i - 1 }} (row {{ ((i - 1) >> 2) + 1 }}, col {{ ((i - 1) & 3) + 1 }})
+                  {{ i }} (row {{ ((i - 1) >> 2) + 1 }}, col {{ ((i - 1) & 3) + 1 }})
                 </option>
                 <option :value="cellCount">
                   Rest spot
@@ -1713,8 +1717,8 @@ const calibrateLabel = computed(() =>
                 </button>
               </div>
             </div>
-            <div v-for="(name, servo) in servoNames" :key="servo" class="flex items-center gap-2">
-              <span class="w-16 shrink-0 text-xs">{{ name }}</span>
+            <div v-for="servo in servoDisplayOrder" :key="servo" class="flex items-center gap-2">
+              <span class="w-16 shrink-0 text-xs">{{ servoNames[servo] }}</span>
               <button
                 class="btn btn-xs select-none [touch-action:none]"
                 :disabled="!armConnected || armRestLocked"
