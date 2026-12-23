@@ -1349,6 +1349,30 @@ onUnmounted(() => {
 const servoNames = SERVO_NAMES;
 const servoDisplayOrder = SERVO_DISPLAY_ORDER;
 const cellCount = CELL_COUNT;
+
+// Saved corner angles for the currently selected calibration cell, in display
+// order (X, Y, Z rows). Returns null until LIST or a save lands real data.
+const calibSelectedCellPoses = computed(() => {
+  const cell = calibrateCell.value;
+  if (cell === REST_SLOT)
+    return null;
+  const range = calibSavedPoses.value[cell];
+  if (!range || range.length < CELL_RANGE_ANGLES)
+    return null;
+  return range;
+});
+
+function formatCorner(range: number[] | null, corner: 0 | 1): string {
+  if (!range)
+    return "—";
+  return servoDisplayOrder
+    .map(servo => range[corner * SERVO_COUNT + servo] ?? "—")
+    .join(", ");
+}
+
+function isFactoryRange(range: number[] | null): boolean {
+  return !!range && range.every(s => s === 90);
+}
 const calibrateLabel = computed(() =>
   calibrateCell.value === cellCount
     ? "rest spot"
@@ -1809,6 +1833,19 @@ const calibrateLabel = computed(() =>
             <p v-if="calibCapturedPose" class="font-mono text-xs">
               Captured: {{ calibCapturedPose.join(', ') }}
             </p>
+            <div v-if="calibrateCell !== cellCount" class="font-mono text-xs">
+              <p v-if="!calibSelectedCellPoses" class="text-base-content/60">
+                Cell {{ calibrateCell + 1 }} corners: no saved range yet.
+              </p>
+              <template v-else>
+                <p :class="isFactoryRange(calibSelectedCellPoses) ? 'text-warning' : ''">
+                  Cell {{ calibrateCell + 1 }} A: ({{ formatCorner(calibSelectedCellPoses, 0) }}) B: ({{ formatCorner(calibSelectedCellPoses, 1) }})
+                </p>
+                <p v-if="isFactoryRange(calibSelectedCellPoses)" class="text-warning">
+                  Still factory defaults — jog + capture + save each corner before GOTO will leave center.
+                </p>
+              </template>
+            </div>
             <p v-if="Object.keys(calibSavedPoses).length" class="font-mono text-xs">
               Saved cells: {{ Object.keys(calibSavedPoses).map(Number).sort((a, b) => a - b).join(', ') }}
             </p>
