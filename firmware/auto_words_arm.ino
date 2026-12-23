@@ -269,6 +269,11 @@ uint16_t degToUs(uint8_t deg) {
 }
 
 void jogServoTo(uint8_t idx, uint8_t deg, int8_t dir) {
+  // Respect the same hard min/max the pose writer uses, so jogging cannot
+  // drive an axis past its configured limit. The kick pulse still fires but
+  // settles back to the clamped deg.
+  if (deg < servoMin[idx]) deg = servoMin[idx];
+  if (deg > servoMax[idx]) deg = servoMax[idx];
   uint16_t us = degToUs(deg);
   if (JOG_KICK_US && dir) {
     servos[idx].writeMicroseconds(us + (dir > 0 ? JOG_KICK_US : -(int16_t)JOG_KICK_US));
