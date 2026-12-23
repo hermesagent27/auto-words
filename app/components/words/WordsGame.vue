@@ -157,21 +157,40 @@ function randomPoseInCellRange(cell: number): number[] | null {
 }
 let capturePosePending = false;
 let posesLoaded = false;
+// GitHub is the source of truth for poses; the arm is pushed to match on connect.
+const persistedPoses: Record<number, number[]> = {};
+const armReportedPoses: Record<number, number[]> = {};
+let posesLoadPromise: Promise<void> | null = null;
 let posesSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let posesSyncInFlight = false;
 let posesSyncPending = false;
 
-async function loadPersistedArmPoses() {
-  if (posesLoaded)
-    return;
-  posesLoaded = true;
-  try {
-    const res = await $fetch<{ poses?: Record<number, number[]> }>("/api/arm/poses");
-    if (res?.poses && Object.keys(res.poses).length)
-      calibSavedPoses.value = { ...calibSavedPoses.value, ...res.poses };
-  }
-  catch {
-    // Offline/local mode is fine; the next firmware LIST will re-seed us.
+function loadPersistedArmPoses(): Promise<void> {
+  posesLoadPromise ??= (async () => {
+    try {
+      const res = await $fetch<{ poses?: Record<number, number[]> }>("/api/arm/poses");
+      if (res?.poses && Object.keys(res.poses).length) {
+        Object.assign(persistedPoses, res.poses);
+        calibSavedPoses.value = { ...calibSavedPoses.value, ...res.poses };
+      }
+    }
+    catch {
+      // Offline/local mode is fine; the next firmware LIST will re-seed us.
+    }
+    posesLoaded = true;
+  })();
+  return posesLoadPromise;
+}
+
+// Write any GitHub-persisted pose the arm doesn't already hold into its EEPROM.
+async function pushPersistedPosesToArm() {
+  for (const [key, pose] of Object.entries(persistedPoses)) {
+    const cell = Number(key);
+    const reported = armReportedPoses[cell];
+    if (reported && reported.length === pose.length && reported.every((v, i) => v === pose[i]))
+      continue;
+    await arm.send.savePose(cell, pose);
+    await new Promise(resolve => setTimeout(resolve, 60));
   }
 }
 
@@ -281,6 +300,10 @@ const arm = createArmBle({
     }
   },
   onPoseEntry: (cell, pose) => {
+    armReportedPoses[cell] = pose;
+    // Persisted poses win over whatever the arm reports until we've pushed them.
+    if (persistedPoses[cell])
+      return;
     calibSavedPoses.value = { ...calibSavedPoses.value, [cell]: pose };
     schedulePosesSync();
   },
@@ -349,7 +372,15 @@ async function connectArm() {
   armError.value = null;
   await arm.connect();
   if (arm.connected) {
+    await loadPersistedArmPoses();
     await arm.send.listPoses();
+    await new Promise(resolve => setTimeout(resolve, 1000)); // let the LIST replies land
+    try {
+      await pushPersistedPosesToArm();
+    }
+    catch (error: unknown) {
+      armError.value = error instanceof Error ? error.message : String(error);
+    }
     // Populate the live readout on connect so the Calibrate panel shows angles
     // before any jog. LIST only fills the saved table, not calibLivePose.
     await arm.send.readPose();
@@ -477,6 +508,8 @@ async function saveCellPose() {
     try {
       await arm.send.savePose(cell, pose);
       calibSavedPoses.value = { ...calibSavedPoses.value, [cell]: pose };
+      persistedPoses[cell] = pose;
+      armReportedPoses[cell] = pose;
       schedulePosesSync();
     }
     catch (error: unknown) {
@@ -494,6 +527,8 @@ async function saveCellPose() {
   try {
     await arm.send.savePose(cell, range);
     calibSavedPoses.value = { ...calibSavedPoses.value, [cell]: range };
+    persistedPoses[cell] = range;
+    armReportedPoses[cell] = range;
     schedulePosesSync();
   }
   catch (error: unknown) {
