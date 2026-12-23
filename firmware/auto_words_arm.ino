@@ -268,18 +268,29 @@ uint16_t degToUs(uint8_t deg) {
   return 544 + (uint32_t)deg * (2400 - 544) / 180;
 }
 
+// Forward declaration: jog uses moveToAbsolute, which is defined later.
+void moveToAbsolute(const uint8_t* pose, int8_t curveDeg);
+
 void jogServoTo(uint8_t idx, uint8_t deg, int8_t dir) {
   // Respect the same hard min/max the pose writer uses, so jogging cannot
-  // drive an axis past its configured limit. The kick pulse still fires but
-  // settles back to the clamped deg.
+  // drive an axis past its configured limit.
   if (deg < servoMin[idx]) deg = servoMin[idx];
   if (deg > servoMax[idx]) deg = servoMax[idx];
-  uint16_t us = degToUs(deg);
-  if (JOG_KICK_US && dir) {
-    servos[idx].writeMicroseconds(us + (dir > 0 ? JOG_KICK_US : -(int16_t)JOG_KICK_US));
-    delay(JOG_KICK_MS);
-  }
-  servos[idx].writeMicroseconds(us);
+  if (deg == currentPose[idx]) return;
+
+  // Jog eases through moveToAbsolute like a word move does; a direct
+  // writeMicroseconds slams at full servo speed and is the "jumpy" jog
+  // Tristan flagged. The 1-degree deadband the old JOG_KICK forced through
+  // does not apply here: an eased ramp writes one tick per degree, so the
+  // servo is already moving by the time it would matter. The old pre-kick
+  // pulse (absolute target + overshoot, BEFORE the eased start) would itself
+  // slam from the current pose baseline, so it is gone; JOG_KICK_US/_MS are
+  // kept only as a documented tuning spot if a future move needs them.
+  (void)dir;
+  uint8_t pose[SERVO_COUNT];
+  for (uint8_t i = 0; i < SERVO_COUNT; i++) pose[i] = currentPose[i];
+  pose[idx] = deg;
+  moveToAbsolute(pose, 0);
 }
 
 void writePose(const uint8_t* pose) {
