@@ -137,9 +137,9 @@ App -> gantry:
   (uint8, firmware clamps 5..200). The app's Settings slider sends words through this packet so
   Tristan can tune play speed without reflashing; a word in flight keeps its own rate.
 - `[0x0B][L][stepMs][cellMin][cellMax][curve][x,y,z x L]` — **WORD_HUMAN, the packet the app
-  actually plays with now.** `poses` are L absolute XYZ angles the app already jittered into a
-  fresh uniform-random point inside each cell's calibrated corner-A/corner-B range, so the
-  stylus never taps the same spot twice in one game. The firmware adds the human layer on top:
+  actually plays with now.** `poses` are L absolute XYZ angles, each the cell's saved pose plus
+  a fresh per-visit nudge (±2 deg per axis), so the stylus never taps the same spot twice in one
+  game. The firmware adds the human layer on top:
   every segment eases via a cubic-in/out curve instead of a constant-speed stepper, the X axis
   gets a slight perpendicular bow (`curve`, signed degrees, sign alternated per segment) so no
   swipe is a straight line, and the inter-tile pause is a fresh uniform random inside the
@@ -148,10 +148,9 @@ App -> gantry:
 - `[0x03][servo][delta]` — jog one axis (int8 degrees), clamped to that axis's limits
 - `[0x04]` — read current pose (responds with POSE)
 - `[0x05][cell]` — move to one cell
-- `[0x06][cell][s0..s5]` — save the touch-range for one cell: corner A (s0..s2) then corner B
-  (s3..s5). The rest slot (16) keeps its plain 3-angle rest pose.
-- `[0x07]` — report all 16 saved ranges (6 bytes each, A+B) plus the 3-byte rest pose, then
-  each axis's min/max limits
+- `[0x06][cell][s0..s2]` — save the single 3-angle pose of one cell (XYZ); the rest slot (16)
+  saves its plain 3-angle rest pose the same way.
+- `[0x07]` — report all 17 slots' saved poses (3 bytes each), then each axis's min/max limits
 - `[0x09][servo][deg]` — set the hard min angle for one axis (0–180)
 - `[0x0A][servo][deg]` — set the hard max angle for one axis (0–180)
 
@@ -160,8 +159,8 @@ Gantry -> app (notifications starting with 0xAA):
 - `[0xAA][0x01]` — done with the current move
 - `[0xAA][0x02][locked]` — rest-lock state changed (1 = red-button lock engaged, 0 = released)
 - `[0xAA][0x04][s0..s2]` — current pose
-- `[0xAA][0x06][cell][s0..sN]` — one saved entry: 6 bytes for a cell range (corner A + B), 3
-  for the rest slot (16)
+- `[0xAA][0x06][cell][s0..s2]` — one saved entry: 3 bytes for every slot (cells 0..15 and the
+  rest slot, 16)
 - `[0xAA][0x08][servo][min][max]` — one axis's hard limits
 
 ## Humanizing (what makes it not look like a bot)
@@ -169,11 +168,11 @@ Gantry -> app (notifications starting with 0xAA):
 Four deliberate imperfections, all tunable from the Settings panel and persisted in the app's
 settings cookie:
 
-- **Random tile contact point.** Each cell calibrates TWO corner poses (corner A and B of its
-  touch area), not one center. Every tile visit picks a fresh uniform-random point inside the
-  box, in all three axes (X, Y and stylus-drop Z). Degenerate ranges (A == B) fall back to the
-  old exact-center behavior. EEPROM magic bumped 0xA7 -> 0xA8 for the new range record; flashes
-  of this firmware require recalibrating both corners of all 16 cells.
+- **Slightly-off tile contact point.** Each cell calibrates ONE pose at its tap point (pick a
+  cell, jog to the center, Capture, Save). Every tile visit lands at that pose plus a fresh
+  uniform-random nudge of ±2 degrees per axis, so the stylus does not tap the exact same spot
+  every time. EEPROM magic bumped 0xA7 -> 0xA8 (corner ranges) -> 0xA9 (back to one pose per
+  cell); flashes of this firmware require recalibrating all 16 cells.
 - **Non-linear speed.** Every move eases via a cubic ease-in-out (fast mid-stroke, slow into
   and out of each tile) rather than a constant per-tick step, and the firmware adds a ~2-degree
   perpendicular bow mid-segment so no swipe is a perfectly straight line.

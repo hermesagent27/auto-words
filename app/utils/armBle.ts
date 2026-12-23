@@ -19,10 +19,9 @@
  *   [0x03][servo][delta] JOG   jog one servo, delta is int8 degrees
  *   [0x04]             POSE   request the current servo pose report
  *   [0x05][cell]       GOTO   move to the saved pose for one cell (0..15) or the rest spot (16)
- *   [0x06][cell][s0..s5] SAVE  persist SIX angles for one cell (0..15): corner A (XAZAYA)
- *                              then corner B (XBZBZB) of the cell's touch area, or the rest
- *                              slot (16) which carries only the 3 rest angles
- *   [0x07]             LIST   request all 16 saved ranges plus the rest spot (slot 16)
+ *   [0x06][cell][s0..s2] SAVE  persist the single 3-angle pose (XYZ) of one cell (0..15), or
+ *                              the 3 rest angles for the rest slot (16)
+ *   [0x07]             LIST   request all 16 saved poses plus the rest spot (slot 16)
  *   [0x09][servo][deg] SET_MIN set the hard lower limit (deg) for one servo
  *   [0x0A][servo][deg] SET_MAX set the hard upper limit (deg) for one servo
  *   Servo index order: 0=X, 1=Z, 2=Y (the gantry axes; the miniArm joints are gone).
@@ -31,8 +30,8 @@
  *   [0xAA][0x01]          DONE  firmware finished the queued move
  *   [0xAA][0x02][locked]  REST LOCK  red-button rest latch (locked: 1, unlocked: 0)
  *   [0xAA][0x04][s0..s2]  POSE  current commanded servo angles
- *   [0xAA][0x06][cell][s0..sN] POSE entry for one slot: 6 bytes for a cell (corner A+B),
- *                              3 bytes for the rest spot (slot 16)
+ *   [0xAA][0x06][cell][s0..s2] POSE entry for one slot: each slot (cells 0..15 and the rest
+ *                              spot, 16) reports its plain 3-angle pose
  *   [0xAA][0x08][servo][min][max]  LIMITS hard angle limits for one servo
  *
  * While the red-button REST LOCK is latched on the arm, the firmware ignores
@@ -73,8 +72,6 @@ export const ARM_STEP_MS_FIRMWARE_MAX = 200;
 
 export const SERVO_COUNT = 3; // gantry: X (ch1/D7), Z (ch3/D5), Y (ch5/D3)
 export const CELL_COUNT = 16;
-// Cells calibrate TWO corner poses (a touch-area range); the rest slot keeps 3.
-export const CELL_RANGE_ANGLES = 6;
 export const REST_SLOT = CELL_COUNT;
 // Firmware clamps the per-tile random pause band into this range.
 export const CELL_PAUSE_FIRMWARE_MIN = 20;
@@ -89,7 +86,7 @@ export type ArmBleCallbacks = {
   onRestLock?: (locked: boolean) => void;
   /** Current live servo angles, after a POSE request. */
   onPose?: (pose: number[]) => void;
-  /** One saved cell range (6 angles) or the rest pose (3 angles), after a LIST request. */
+  /** One saved cell pose or the rest pose (3 angles each), after a LIST request. */
   onPoseEntry?: (cell: number, pose: number[]) => void;
   /** Hard angle limits for one axis, after a LIST or SET_MIN/SET_MAX. */
   onLimits?: (servo: number, min: number, max: number) => void;
@@ -153,7 +150,7 @@ export function createArmBle(callbacks: ArmBleCallbacks = {}) {
     }
     if (type === NOTIFY.POSE_ENTRY && value.byteLength >= 3 + SERVO_COUNT) {
       const cell = value.getUint8(2);
-      const count = value.byteLength - 3; // 6 for a cell range, 3 for the rest slot
+      const count = value.byteLength - 3; // always 3: every slot carries one pose
       callbacks.onPoseEntry?.(cell, Array.from({ length: count }, (_, i) => value.getUint8(3 + i)));
       return;
     }
@@ -277,9 +274,9 @@ export function createArmBle(callbacks: ArmBleCallbacks = {}) {
     jog: (servo: number, delta: number, quiet = false) => write([PACKET.JOG, servo, delta & 0xFF], quiet),
     readPose: (quiet = false) => write([PACKET.POSE], quiet),
     goToPose: (cell: number) => write([PACKET.GOTO, cell]),
-    // Cells send 6 angles (corner A + corner B); the rest slot sends 3.
+    // Every slot saves 3 angles: the cell's single tap pose, or the rest pose.
     savePose: (cell: number, pose: number[]) =>
-      write([PACKET.SAVE, cell, ...pose.slice(0, cell === REST_SLOT ? SERVO_COUNT : CELL_RANGE_ANGLES)]),
+      write([PACKET.SAVE, cell, ...pose.slice(0, SERVO_COUNT)]),
     listPoses: () => write([PACKET.LIST]),
     setMin: (servo: number, deg: number) => write([PACKET.SET_MIN, servo, Math.max(0, Math.min(180, deg))]),
     setMax: (servo: number, deg: number) => write([PACKET.SET_MAX, servo, Math.max(0, Math.min(180, deg))]),

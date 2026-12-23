@@ -3,7 +3,7 @@ import type { Point } from "~/utils/boardGeometry";
 import type { ScoredWord, SuggestionMode, Tile } from "~/utils/solver";
 
 import { readBoardAtCorners, warmupOcr } from "~/composables/useOcr";
-import { CELL_COUNT, CELL_PAUSE_FIRMWARE_MAX, CELL_PAUSE_FIRMWARE_MIN, CELL_RANGE_ANGLES, createArmBle, REST_SLOT, SERVO_COUNT } from "~/utils/armBle";
+import { CELL_COUNT, CELL_PAUSE_FIRMWARE_MAX, CELL_PAUSE_FIRMWARE_MIN, createArmBle, REST_SLOT, SERVO_COUNT } from "~/utils/armBle";
 import { projectBoardPoint } from "~/utils/boardGeometry";
 import { createBoardConsensus, createWordChangeMonitor, currentConfirmedBoard, hasEnoughReadableTiles } from "~/utils/consensus";
 import { predictPathPosition, suggestedCombinations } from "~/utils/solver";
@@ -126,34 +126,29 @@ let armDoneTimeout: ReturnType<typeof setTimeout> | null = null;
 const armBleSupported = ref(false);
 const calibrateOpen = ref(false);
 const calibrateCell = ref(0);
-// Which corner of the selected cell's touch area is being captured/saved in
-// the Calibrate panel. The rest slot ignores this and always saves 3 angles.
-const calibrateCorner = ref<0 | 1>(0);
 const jogSize = ref(1);
 const calibLivePose = ref<number[] | null>(null);
 const calibCapturedPose = ref<number[] | null>(null);
-// Cells store their full 6-angle range (corner A then corner B, 3 angles
-// each); the rest slot keeps a 3-angle pose. Populated by LIST on connect and
-// mirrored up to /api/arm/poses for cross-device persistence.
+// Cells store a single 3-angle pose (the tap point; at play time the app
+// nudges it by a few degrees per visit); the rest slot is 3 angles too.
+// Populated by LIST on connect and mirrored up to /api/arm/poses for
+// cross-device persistence.
 const calibSavedPoses = ref<Record<number, number[]>>({});
 // Hard per-axis travel limits shown in the Calibrate panel; the firmware owns
 // these (EEPROM-backed) and pushes them on LIST/SET_MIN/SET_MAX.
 const calibLimits = ref<Record<number, { min: number; max: number }>>({});
 
 /**
- * The random touch point for one visit of one cell: a fresh uniform random
- * per axis inside [min(A,B), max(A,B)] from the saved range. A cell with a
- * degenerate range (uncalibrated, A == B) always returns its center.
+ * The touch point for one visit of one cell: the cell's single saved pose
+ * plus a fresh uniform-random nudge of ±2deg per axis (the tap is a point,
+ * not an exact repeat). Returns null while no pose is saved; the rest slot
+ * (16) returns null so callers only use this for real cells.
  */
 function randomPoseInCellRange(cell: number): number[] | null {
-  const range = calibSavedPoses.value[cell];
-  if (!range || range.length < CELL_RANGE_ANGLES)
+  const pose = calibSavedPoses.value[cell];
+  if (!pose || pose.length < SERVO_COUNT)
     return null;
-  return [0, 1, 2].map((s) => {
-    const a = range[s]!;
-    const b = range[s + SERVO_COUNT]!;
-    return randInt(Math.min(a, b), Math.max(a, b));
-  });
+  return [0, 1, 2].map(s => pose[s]! + randInt(-2, 2));
 }
 let capturePosePending = false;
 let posesLoaded = false;
@@ -494,41 +489,20 @@ async function testGoToCell() {
 
 async function saveCellPose() {
   if (!calibCapturedPose.value) {
-    armError.value = "Nothing captured yet. Jog the arm onto the corner, then Capture.";
+    armError.value = "Nothing captured yet. Jog the arm onto the cell, then Capture.";
     return;
   }
   const cell = calibrateCell.value;
-  // Rest slot always saves the plain 3-angle pose; a cell saves the captured
-  // corner into the right half of its 6-angle range, reusing the other
-  // corner from the saved table or mirroring this capture if none exists.
-  if (cell === REST_SLOT) {
-    const pose = calibCapturedPose.value.slice(0, SERVO_COUNT);
-    if (pose.length < SERVO_COUNT)
-      return;
-    try {
-      await arm.send.savePose(cell, pose);
-      calibSavedPoses.value = { ...calibSavedPoses.value, [cell]: pose };
-      persistedPoses[cell] = pose;
-      armReportedPoses[cell] = pose;
-      schedulePosesSync();
-    }
-    catch (error: unknown) {
-      armError.value = error instanceof Error ? error.message : String(error);
-    }
+  // One point per tile now: every slot (cells and the rest slot) saves the
+  // plain 3-angle captured pose.
+  const pose = calibCapturedPose.value.slice(0, SERVO_COUNT);
+  if (pose.length < SERVO_COUNT)
     return;
-  }
-  const captured = calibCapturedPose.value.slice(0, SERVO_COUNT);
-  const existing = calibSavedPoses.value[cell];
-  const range: number[] = existing && existing.length >= CELL_RANGE_ANGLES
-    ? [...existing.slice(0, CELL_RANGE_ANGLES)]
-    : [...captured, ...captured]; // first corner saved: degenerate range
-  for (let s = 0; s < SERVO_COUNT; s++)
-    range[calibrateCorner.value * SERVO_COUNT + s] = captured[s]!;
   try {
-    await arm.send.savePose(cell, range);
-    calibSavedPoses.value = { ...calibSavedPoses.value, [cell]: range };
-    persistedPoses[cell] = range;
-    armReportedPoses[cell] = range;
+    await arm.send.savePose(cell, pose);
+    calibSavedPoses.value = { ...calibSavedPoses.value, [cell]: pose };
+    persistedPoses[cell] = pose;
+    armReportedPoses[cell] = pose;
     schedulePosesSync();
   }
   catch (error: unknown) {
@@ -538,10 +512,8 @@ async function saveCellPose() {
 
 /**
  * Build the absolute XYZ pose list for one word's cell visit: every visited
- * cell becomes one [x,y,z] triple, each coordinate a fresh uniform random
- * inside that cell's calibrated corner-A/corner-B range. Returns null if any
- * cell is not yet calibrated as a 6-angle range (fall back to the legacy
- * fixed-pose play in that case).
+ * cell becomes one [x,y,z] triple, the cell's single saved pose plus a small
+ * per-visit nudge. Returns null if any cell has no saved pose yet.
  *
  * Inter-word pauses are inserted as { kind: "pause" } queue entries; the
  * firmware parks at rest between every pair of words, so a pause entry is
@@ -671,7 +643,7 @@ function sendWordsToArm() {
 
     const poses = wordToPoseList(playCells);
     if (!poses) {
-      armError.value = "Uncalibrated cells in this word — recalibrate ranges for all 16 cells";
+      armError.value = "Uncalibrated cells in this word — save a pose for each cell first";
       stopPlayback();
       return;
     }
@@ -1385,33 +1357,31 @@ const servoNames = SERVO_NAMES;
 const servoDisplayOrder = SERVO_DISPLAY_ORDER;
 const cellCount = CELL_COUNT;
 
-// Saved corner angles for the currently selected calibration cell, in display
-// order (X, Y, Z rows). Returns null until LIST or a save lands real data.
+// Saved pose for the currently selected calibration cell, shown in the
+// readout line in display order (X, Y, Z rows). Null until LIST or a save
+// lands real data.
 const calibSelectedCellPoses = computed(() => {
   const cell = calibrateCell.value;
   if (cell === REST_SLOT)
     return null;
-  const range = calibSavedPoses.value[cell];
-  if (!range || range.length < CELL_RANGE_ANGLES)
+  const pose = calibSavedPoses.value[cell];
+  if (!pose || pose.length < SERVO_COUNT)
     return null;
-  return range;
+  return pose;
 });
 
-function formatCorner(range: number[] | null, corner: 0 | 1): string {
-  if (!range)
+function formatPose(pose: number[] | null): string {
+  if (!pose)
     return "—";
   return servoDisplayOrder
-    .map(servo => range[corner * SERVO_COUNT + servo] ?? "—")
+    .map(servo => pose[servo] ?? "—")
     .join(", ");
 }
 
-function isFactoryRange(range: number[] | null): boolean {
-  return !!range && range.every(s => s === 90);
-}
 const calibrateLabel = computed(() =>
   calibrateCell.value === cellCount
     ? "rest spot"
-    : `cell ${calibrateCell.value + 1} corner ${calibrateCorner.value === 0 ? "A" : "B"}`);
+    : `cell ${calibrateCell.value + 1}`);
 </script>
 
 <template>
@@ -1718,11 +1688,10 @@ const calibrateLabel = computed(() =>
           </button>
           <div v-if="calibrateOpen" class="space-y-2 px-3 pb-2 text-sm">
             <p class="text-xs text-base-content/70">
-              Each cell stores TWO corner poses that box its touch area; at play time the app
-              picks a fresh random point inside the box per visit, so the stylus never taps the
-              same spot twice. Pick a cell, choose corner A or B, jog onto that corner of the
-              cell, Capture, Save. Repeat for the other corner, then the next cell. Poses
-              persist on the arm itself. Min/max set each axis's hard travel limits.
+              Each cell stores ONE saved pose at its center; at play time the app nudges it by a
+              couple of degrees per visit so the stylus never taps the exact same spot twice. Pick
+              a cell, jog onto its center, Capture, Save, then the next cell. Poses persist on the
+              arm itself. Min/max set each axis's hard travel limits.
             </p>
             <div class="flex flex-wrap items-center gap-2">
               <label class="text-xs">Cell</label>
@@ -1734,25 +1703,6 @@ const calibrateLabel = computed(() =>
                   Rest spot
                 </option>
               </select>
-              <template v-if="calibrateCell !== cellCount">
-                <label class="text-xs">Corner</label>
-                <div class="join">
-                  <button
-                    class="btn btn-xs join-item"
-                    :class="calibrateCorner === 0 ? 'btn-primary' : 'btn-ghost'"
-                    @click="calibrateCorner = 0"
-                  >
-                    A
-                  </button>
-                  <button
-                    class="btn btn-xs join-item"
-                    :class="calibrateCorner === 1 ? 'btn-primary' : 'btn-ghost'"
-                    @click="calibrateCorner = 1"
-                  >
-                    B
-                  </button>
-                </div>
-              </template>
               <label class="text-xs">Jog step</label>
               <div class="join">
                 <button
@@ -1870,16 +1820,11 @@ const calibrateLabel = computed(() =>
             </p>
             <div v-if="calibrateCell !== cellCount" class="font-mono text-xs">
               <p v-if="!calibSelectedCellPoses" class="text-base-content/60">
-                Cell {{ calibrateCell + 1 }} corners: no saved range yet.
+                Cell {{ calibrateCell + 1 }}: no saved pose yet (jog + Capture + Save to set one).
               </p>
-              <template v-else>
-                <p :class="isFactoryRange(calibSelectedCellPoses) ? 'text-warning' : ''">
-                  Cell {{ calibrateCell + 1 }} A: ({{ formatCorner(calibSelectedCellPoses, 0) }}) B: ({{ formatCorner(calibSelectedCellPoses, 1) }})
-                </p>
-                <p v-if="isFactoryRange(calibSelectedCellPoses)" class="text-warning">
-                  Still factory defaults — jog + capture + save each corner before GOTO will leave center.
-                </p>
-              </template>
+              <p v-else>
+                Cell {{ calibrateCell + 1 }} saved: ({{ formatPose(calibSelectedCellPoses) }})
+              </p>
             </div>
             <p v-if="Object.keys(calibSavedPoses).length" class="font-mono text-xs">
               Saved cells: {{ Object.keys(calibSavedPoses).map(Number).sort((a, b) => a - b).join(', ') }}
