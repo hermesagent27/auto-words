@@ -622,8 +622,10 @@ void handleByte(uint8_t b) {
         int16_t next = (int16_t)currentPose[servo] + delta;
         if (next < (int16_t)servoMin[servo]) next = servoMin[servo];
         if (next > (int16_t)servoMax[servo]) next = servoMax[servo];
-        currentPose[servo] = (uint8_t)next;
-        jogServoTo(servo, currentPose[servo], delta > 0 ? 1 : (delta < 0 ? -1 : 0));
+        // Do NOT pre-write currentPose here: moveToAbsolute eases FROM
+        // currentPose TO the target, so writing the target first would zero
+        // the delta and the jog would do nothing (the v0.7.3 jog-dead bug).
+        jogServoTo(servo, (uint8_t)next, delta > 0 ? 1 : (delta < 0 ? -1 : 0));
       }
       break;
     }
