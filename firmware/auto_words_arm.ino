@@ -268,8 +268,9 @@ uint16_t degToUs(uint8_t deg) {
   return 544 + (uint32_t)deg * (2400 - 544) / 180;
 }
 
-// Forward declaration: jog uses moveToAbsolute, which is defined later.
+// Forward declarations: jog uses moveToAbsolute and notifyPose, both defined later.
 void moveToAbsolute(const uint8_t* pose, int8_t curveDeg);
+void notifyPose();
 
 void jogServoTo(uint8_t idx, uint8_t deg, int8_t dir) {
   // Respect the same hard min/max the pose writer uses, so jogging cannot
@@ -291,6 +292,11 @@ void jogServoTo(uint8_t idx, uint8_t deg, int8_t dir) {
   for (uint8_t i = 0; i < SERVO_COUNT; i++) pose[i] = currentPose[i];
   pose[idx] = deg;
   moveToAbsolute(pose, 0);
+  // Report the landed angles after every jog (tap or hold-tick) so the app's
+  // live readout tracks the arm without the app having to time a POSE request
+  // around the eased move. A hold sends one POSE per tick; NOTIFY_PACE_MS in
+  // notifyBytes() spaces them so the HM-10 TX buffer doesn't drop bytes.
+  notifyPose();
 }
 
 void writePose(const uint8_t* pose) {

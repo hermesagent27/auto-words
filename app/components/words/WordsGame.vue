@@ -368,8 +368,9 @@ async function armRest() {
 
 // Press-and-hold jogging: first jog fires on pointerdown, repeats while held
 // (initial delay then fixed interval), and stops on release/leave/cancel.
-// Repeat ticks skip their own POSE read so a hold doesn't stack BLE round-trips;
-// one readPose on release refreshes the readout.
+// The firmware now emits a POSE report after EVERY jog (tap or hold-tick) the
+// instant the eased move lands, so the live readout tracks the arm with no
+// release-time readPose and no BLE round-trip guessing at the move duration.
 const JOG_HOLD_DELAY_MS = 350;
 const JOG_REPEAT_MS = 150;
 
@@ -379,6 +380,8 @@ let jogRepeatTimer: ReturnType<typeof setInterval> | null = null;
 async function jogServo(servo: number, delta: number, quiet = false) {
   try {
     await arm.send.jog(servo, delta, quiet);
+    // The firmware reports POSE when each eased jog lands, so taps need no
+    // explicit readPose to keep the live readout honest (see onPose).
   }
   catch (error: unknown) {
     armError.value = error instanceof Error ? error.message : String(error);
@@ -443,10 +446,9 @@ function stopJogHold() {
 }
 
 function endJogHold() {
-  const wasHolding = jogDelayTimer !== null || jogRepeatTimer !== null;
+  // No release-time readPose: each jog tick already pushed its own POSE, so
+  // the readout is current the moment the last eased tick lands.
   stopJogHold();
-  if (wasHolding && armConnected.value && !armRestLocked.value)
-    void arm.send.readPose(true);
 }
 
 async function testGoToCell() {
