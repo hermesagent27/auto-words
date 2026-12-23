@@ -5,7 +5,10 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { suggestedCombinations, suggestedWords, Trie, type Tile } from "../app/utils/solver.ts";
+
+import type { Tile } from "../app/utils/solver.ts";
+
+import { suggestedCombinations, suggestedWords, Trie } from "../app/utils/solver.ts";
 
 function boardFromRows(rows: string[]): Tile[][] {
   return rows.map((row, r) =>
@@ -14,8 +17,20 @@ function boardFromRows(rows: string[]): Tile[][] {
 }
 
 const WORDS = [
-  "deal", "dealt", "aled", "lead", "dale", "daleth",
-  "jade", "jaded", "dj", "deax", "jx", "xk", "zjx", "jxk",
+  "deal",
+  "dealt",
+  "aled",
+  "lead",
+  "dale",
+  "daleth",
+  "jade",
+  "jaded",
+  "dj",
+  "deax",
+  "jx",
+  "xk",
+  "zjx",
+  "jxk",
 ];
 
 function trieWith(words: string[]): Trie {
