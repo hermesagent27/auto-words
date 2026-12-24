@@ -17,6 +17,8 @@ function headers(token: string) {
 }
 
 const POSES_PATH = "data/arm-poses.json";
+const CELL_COUNT = 16;
+const SERVO_COUNT = 3;
 
 /**
  * Load the persisted arm poses from GitHub. Returns an empty map when the file
@@ -36,8 +38,13 @@ export default defineEventHandler(async () => {
     const poses: Record<number, number[]> = {};
     for (const [key, value] of Object.entries(parsed.poses ?? {})) {
       const cell = Number.parseInt(key, 10);
-      if (Number.isFinite(cell) && Array.isArray(value))
-        poses[cell] = value;
+      if (!Number.isFinite(cell) || cell < 0 || cell > CELL_COUNT)
+        continue;
+      if (!Array.isArray(value) || value.length !== SERVO_COUNT)
+        continue;
+      if (!value.every(v => Number.isFinite(v) && v >= 0 && v <= 180))
+        continue;
+      poses[cell] = value.map(v => Math.round(v));
     }
     return { poses, persisted: "github" };
   }

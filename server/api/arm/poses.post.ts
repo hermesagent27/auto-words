@@ -45,7 +45,7 @@ export default defineEventHandler(async (event) => {
       continue;
     if (!Array.isArray(value) || value.length !== SERVO_COUNT)
       continue;
-    if (!value.every(v => Number.isFinite(v) && v >= 0 && v <= 255))
+    if (!value.every(v => Number.isFinite(v) && v >= 0 && v <= 180))
       continue;
     sanitized[String(cell)] = value.map(v => Math.round(v));
   }

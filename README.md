@@ -139,25 +139,28 @@ App -> gantry:
 - `[0x0B][L][stepMs][cellMin][cellMax][curve][x,y,z x L]` — **WORD_HUMAN, the packet the app
   actually plays with now.** `poses` are L absolute XYZ angles, each the cell's saved pose plus
   a fresh per-visit nudge (±2 deg per axis), so the stylus never taps the same spot twice in one
-  game. The firmware adds the human layer on top:
+  game. `L` is bounded by the firmware packet buffer (currently max 40 poses per packet).
+  The firmware adds the human layer on top:
   every segment eases via a cubic-in/out curve instead of a constant-speed stepper, the X axis
   gets a slight perpendicular bow (`curve`, signed degrees, sign alternated per segment) so no
   swipe is a straight line, and the inter-tile pause is a fresh uniform random inside the
-  `[cellMin, cellMax]` ms band (clamped 20..2000). A word in flight keeps its own parameters.
+  `[cellMin, cellMax]` ms band (on-wire uint8, clamped 20..255). A word in flight keeps its own parameters.
 - `[0x02]` — rest pose
 - `[0x03][servo][delta]` — jog one axis (int8 degrees), clamped to that axis's limits
 - `[0x04]` — read current pose (responds with POSE)
 - `[0x05][cell]` — move to one cell
 - `[0x06][cell][s0..s2]` — save the single 3-angle pose of one cell (XYZ); the rest slot (16)
   saves its plain 3-angle rest pose the same way.
-- `[0x07]` — report all 17 slots' saved poses (3 bytes each), then each axis's min/max limits
+- `[0x07]` — report all 17 slots' saved poses (3 bytes each), then each axis's min/max limits,
+  then a rest-lock state snapshot
 - `[0x09][servo][deg]` — set the hard min angle for one axis (0–180)
 - `[0x0A][servo][deg]` — set the hard max angle for one axis (0–180)
 
 Gantry -> app (notifications starting with 0xAA):
 
 - `[0xAA][0x01]` — done with the current move
-- `[0xAA][0x02][locked]` — rest-lock state changed (1 = red-button lock engaged, 0 = released)
+- `[0xAA][0x02][locked]` — rest-lock state (1 = red-button lock engaged, 0 = released),
+  emitted on lock toggles and after LIST snapshots
 - `[0xAA][0x04][s0..s2]` — current pose
 - `[0xAA][0x06][cell][s0..s2]` — one saved entry: 3 bytes for every slot (cells 0..15 and the
   rest slot, 16)

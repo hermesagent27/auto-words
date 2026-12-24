@@ -133,6 +133,11 @@ type ArmQueueItem
 const armSendQueue: ArmQueueItem[] = [];
 let armSending = false;
 let armDoneTimeout: ReturnType<typeof setTimeout> | null = null;
+const ARM_DONE_TIMEOUT_MIN_MS = 20000;
+const ARM_DONE_TIMEOUT_MARGIN_MS = 5000;
+const ARM_DONE_TIMEOUT_MAX_MS = 180000;
+// Keep in sync with TAP_DWELL_MS in firmware/auto_words_arm.ino.
+const ARM_FIRMWARE_TAP_DWELL_MS = 80;
 
 const armBleSupported = ref(false);
 const calibrateOpen = ref(false);
@@ -257,10 +262,11 @@ async function armSendNext(): Promise<void> {
     await arm.send.wordHuman(next.stepMs, next.cellMinMs, next.cellMaxMs, next.curveDeg, next.poses);
     if (armDoneTimeout !== null)
       clearTimeout(armDoneTimeout);
+    const timeoutMs = estimateWordTimeoutMs(next);
     armDoneTimeout = setTimeout(() => {
-      armError.value = "Arm didn't acknowledge a word — skipping ahead";
-      void armSendNext();
-    }, 20000);
+      armError.value = "Arm didn't acknowledge the last word in time — stopping playback to avoid desync";
+      stopPlayback();
+    }, timeoutMs);
   }
   catch (error: unknown) {
     armError.value = error instanceof Error ? error.message : String(error);
@@ -534,27 +540,56 @@ function wordToPoseList(cells: number[]): number[] | null {
   const poses: number[] = [];
   // Each word starts from the rest pose, so travel direction is measured from it.
   const rest = calibSavedPoses.value[REST_SLOT];
-  let prev: number[] | null = rest && rest.length >= SERVO_COUNT ? rest : null;
+  let prev: number[] | null = rest && rest.length >= SERVO_COUNT ? rest.slice(0, SERVO_COUNT).map(clampServoDeg) : null;
   const dirs = [0, 0, 0];
   for (const cell of cells) {
     const pose = randomPoseInCellRange(cell);
     if (!pose)
       return null;
-    const target = [...pose];
+    const basePose = pose.slice(0, SERVO_COUNT).map(clampServoDeg);
+    const target = [...basePose];
     // Only X (0) and Y (2) have lash; Z (1, stylus up/down) is left alone.
     for (const s of [0, 2]) {
-      const dir = prev ? Math.sign(pose[s]! - prev[s]!) : 0;
+      const dir = prev ? Math.sign(basePose[s]! - prev[s]!) : 0;
       if (dir === 0)
         continue;
       // Compensate only on a reversal; same-direction moves are already engaged.
       if (dirs[s] !== 0 && dir !== dirs[s])
-        target[s] = pose[s]! + dir * BACKLASH_DEG;
+        target[s] = clampServoDeg(basePose[s]! + dir * BACKLASH_DEG);
       dirs[s] = dir;
     }
-    prev = pose;
+    prev = [...target];
     poses.push(...target);
   }
   return poses;
+}
+
+function clampServoDeg(value: number): number {
+  return Math.max(0, Math.min(180, Math.round(value)));
+}
+
+function estimateWordTimeoutMs(item: Extract<ArmQueueItem, { kind: "word" }>): number {
+  const poseCount = Math.floor(item.poses.length / SERVO_COUNT);
+  if (!poseCount)
+    return ARM_DONE_TIMEOUT_MIN_MS;
+  const savedRest = calibSavedPoses.value[REST_SLOT];
+  const rest = savedRest && savedRest.length >= SERVO_COUNT
+    ? savedRest.slice(0, SERVO_COUNT).map(clampServoDeg)
+    : [90, 90, 90];
+  let totalMs = 0;
+  let previous = [...rest];
+  for (let i = 0; i < poseCount; i++) {
+    const pose = [0, 1, 2].map(s => clampServoDeg(item.poses[i * SERVO_COUNT + s] ?? previous[s]!));
+    const maxDelta = Math.max(...[0, 1, 2].map(s => Math.abs(pose[s]! - previous[s]!)));
+    totalMs += maxDelta * item.stepMs;
+    if (i + 1 < poseCount)
+      totalMs += item.cellMaxMs;
+    previous = pose;
+  }
+  const restDelta = Math.max(...[0, 1, 2].map(s => Math.abs(rest[s]! - previous[s]!)));
+  totalMs += restDelta * item.stepMs + ARM_FIRMWARE_TAP_DWELL_MS;
+  const predicted = Math.round(totalMs * 1.6) + ARM_DONE_TIMEOUT_MARGIN_MS;
+  return Math.max(ARM_DONE_TIMEOUT_MIN_MS, Math.min(ARM_DONE_TIMEOUT_MAX_MS, predicted));
 }
 
 /**
@@ -637,7 +672,8 @@ function sendWordsToArm() {
   const items: ArmQueueItem[] = [];
   const plannedWordCount = selectedWords.value.length;
 
-  selectedWords.value.forEach((word, index) => {
+  for (let index = 0; index < selectedWords.value.length; index++) {
+    const word = selectedWords.value[index]!;
     const cells = withViaPoints(currentCellIndices(word, selectedWords.value.slice(0, index)));
 
     // Is THIS the word that gets flubbed? wordsUntilMistake counts REAL
@@ -677,7 +713,7 @@ function sendWordsToArm() {
     items.push({ kind: "word", stepMs, cellMinMs: cellMin, cellMaxMs: cellMax, curveDeg: CURVE_DEG, poses });
     if (index < plannedWordCount - 1)
       items.push({ kind: "pause", waitMs: HUMANIZE ? randInt(interWordMinMs.value, interWordMaxMs.value) : interWordMinMs.value });
-  });
+  }
 
   armSendQueue.push(...items);
   armSending = true;

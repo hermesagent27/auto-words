@@ -61,7 +61,8 @@
  *   [0x06][cell][s0..s2] SAVE persist the single 3-angle pose (tap point) of
  *                              one cell (0..15); the rest slot (16) keeps its
  *                              three-angle rest pose
- *   [0x07]             LIST   report all 16 saved poses plus the rest pose
+ *   [0x07]             LIST   report all 16 saved poses plus the rest pose,
+ *                              all per-axis limits, and current rest-lock state
  *   [0x0B][L][step][cMin][cMax][arc][x,y,z x L] WORD_HUMAN humanized play:
  *                              L ABSOLUTE poses (the app picks each one at the
  *                              cell's saved pose plus a small per-visit
@@ -70,7 +71,8 @@
  *                              bow of `arc` degrees (uint8 signed) added
  *                              mid-move so no swipe is a straight line, and
  *                              a fresh random inter-tile pause drawn from
- *                              [cMin, cMax] ms per tile.
+ *                              [cMin, cMax] ms per tile (wire values are
+ *                              uint8, so the max on-wire pause is 255 ms).
  *   [0x09][servo][deg] SET_MIN set the hard lower limit (deg) for one servo
  *   [0x0A][servo][deg] SET_MAX set the hard upper limit (deg) for one servo
  *   Servo index order on the wire: 0=X, 1=Z, 2=Y
@@ -82,7 +84,8 @@
  *   [0xAA][0x04][s0..s2]      POSE  current commanded servo angles
  *   [0xAA][0x06][cell][s0..s2]      saved pose for one slot (3 bytes each;
  *                                   cells 0..15 and the rest pose, slot 16)
- *   [0xAA][0x02][locked]      REST LOCK state change (locked: 1, unlocked: 0)
+ *   [0xAA][0x02][locked]      REST LOCK state (locked: 1, unlocked: 0),
+ *                              emitted on lock toggles and after LIST
  *   [0xAA][0x08][servo][min][max]   LIMITS hard angle limits for one servo
  */
 
@@ -137,7 +140,7 @@ static const uint16_t MOVE_STEP_MS_MAX  = 200; // WORD_TIMED clamp ceiling
 static const uint16_t INTER_CELL_MS     = 120;
 // Humanized per-tile pause band, clamp limits for the app-sent [cMin,cMax].
 static const uint16_t CELL_PAUSE_MS_MIN = 20;
-static const uint16_t CELL_PAUSE_MS_MAX = 2000;
+static const uint16_t CELL_PAUSE_MS_MAX = 255;
 static const uint16_t TAP_DWELL_MS      = 80;  // dwell at final touch of a cell
 static const uint16_t REST_TIMEOUT_MS   = 1500;
 
@@ -296,8 +299,11 @@ void jogServoTo(uint8_t idx, uint8_t deg, int8_t dir) {
 
 void writePose(const uint8_t* pose) {
   for (uint8_t i = 0; i < SERVO_COUNT; i++) {
-    currentPose[i] = pose[i];
-    writeServo(i, pose[i]);
+    uint8_t clamped = pose[i];
+    if (clamped < servoMin[i]) clamped = servoMin[i];
+    if (clamped > servoMax[i]) clamped = servoMax[i];
+    currentPose[i] = clamped;
+    writeServo(i, clamped);
   }
 }
 
@@ -534,7 +540,9 @@ void playWordHuman(const uint8_t* poses, uint8_t count, uint16_t stepMs,
 
 // ---------------------------------------------------------------------------
 
-uint8_t buf[32];
+// Packet RX buffer. WORD_HUMAN is opcode + 5-byte header + 3 bytes/pose.
+// 128 bytes allows up to 40 poses in one packet (6 + 40*3 = 126).
+uint8_t buf[128];
 uint8_t bufLen = 0;
 unsigned long lastByteMs = 0;
 
@@ -563,9 +571,13 @@ uint8_t expectedPacketLen() {
       return (buf[1] > sizeof(buf) - 3) ? 0 : (uint8_t)(3 + buf[1]);
     case PKT_WORD_HUMAN:
       if (bufLen < 2) return 0;
-      // 5-byte header (L, stepMs, cellMin, cellMax, curve) + 3 bytes per pose.
-      if (buf[1] > 16) return 0;
-      return (uint8_t)(5 + buf[1] * SERVO_COUNT);
+      // opcode + 5-byte header (L, stepMs, cellMin, cellMax, curve)
+      // + 3 bytes per pose.
+      {
+        uint16_t total = (uint16_t)6 + (uint16_t)buf[1] * SERVO_COUNT;
+        if (total > sizeof(buf)) return 0;
+        return (uint8_t)total;
+      }
     default: return 0;
   }
 }
@@ -586,7 +598,9 @@ void handleByte(uint8_t b) {
     // Unknown opcode or oversize WORD: drop. A WORD-family header still
     // waiting for its length byte keeps buffering.
     if ((type == PKT_WORD || type == PKT_WORD_TIMED || type == PKT_WORD_HUMAN) && bufLen < 2) return;
-    bufLen = 0;
+    // Resync hard on malformed/oversize packets so payload bytes cannot be
+    // re-read as fresh opcodes.
+    discardIncoming();
     return;
   }
   if (bufLen < need) return;
@@ -660,6 +674,7 @@ void handleByte(uint8_t b) {
     case PKT_LIST:
       for (uint8_t c = 0; c <= REST_SLOT; c++) notifyPoseEntry(c);
       for (uint8_t s = 0; s < SERVO_COUNT; s++) notifyLimits(s);
+      notifyRestLock();
       break;
   }
   bufLen = 0;
