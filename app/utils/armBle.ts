@@ -21,7 +21,8 @@
  *   [0x05][cell]       GOTO   move to the saved pose for one cell (0..15) or the rest spot (16)
  *   [0x06][cell][s0..s2] SAVE  persist the single 3-angle pose (XYZ) of one cell (0..15), or
  *                              the 3 rest angles for the rest slot (16)
- *   [0x07]             LIST   request all 16 saved poses plus the rest spot (slot 16)
+ *   [0x07]             LIST   request all 16 saved poses plus the rest spot (slot 16),
+ *                             then per-axis limits and current rest-lock state
  *   [0x09][servo][deg] SET_MIN set the hard lower limit (deg) for one servo
  *   [0x0A][servo][deg] SET_MAX set the hard upper limit (deg) for one servo
  *   Servo index order: 0=X, 1=Z, 2=Y (the gantry axes; the miniArm joints are gone).
@@ -75,7 +76,11 @@ export const CELL_COUNT = 16;
 export const REST_SLOT = CELL_COUNT;
 // Firmware clamps the per-tile random pause band into this range.
 export const CELL_PAUSE_FIRMWARE_MIN = 20;
-export const CELL_PAUSE_FIRMWARE_MAX = 2000;
+// WORD_HUMAN encodes cMin/cMax as uint8, so on-wire max is 255 ms.
+export const CELL_PAUSE_FIRMWARE_MAX = 255;
+// Firmware RX buffer is 128 bytes and WORD_HUMAN uses:
+// [opcode][L][step][cMin][cMax][curve][x,y,z x L] -> 6 + 3L bytes.
+export const WORD_HUMAN_FIRMWARE_MAX_POSES = 40;
 
 export type ArmStatus = "unsupported" | "disconnected" | "connecting" | "connected";
 
@@ -260,16 +265,26 @@ export function createArmBle(callbacks: ArmBleCallbacks = {}) {
     // jittered inside its cell's range by the caller); the firmware eases
     // every move, bows the path by `curve` degrees (uint8 signed), and picks
     // a fresh random inter-tile pause inside [cellMin, cellMax] per tile.
-    wordHuman: (stepMs: number, cellMin: number, cellMax: number, curve: number, poses: number[]) =>
-      write([
+    wordHuman: (stepMs: number, cellMin: number, cellMax: number, curve: number, poses: number[]) => {
+      const poseCount = Math.floor(poses.length / SERVO_COUNT);
+      if (poseCount > WORD_HUMAN_FIRMWARE_MAX_POSES) {
+        throw new Error(
+          `Word path too long for firmware packet (${poseCount} poses > ${WORD_HUMAN_FIRMWARE_MAX_POSES})`,
+        );
+      }
+      const poseBytes = poses
+        .slice(0, poseCount * SERVO_COUNT)
+        .map(deg => Math.max(0, Math.min(180, Math.round(deg))));
+      return write([
         PACKET.WORD_HUMAN,
-        Math.max(0, Math.min(16, Math.floor(poses.length / SERVO_COUNT))),
-        stepMs & 0xFF,
-        cellMin & 0xFF,
-        cellMax & 0xFF,
+        poseCount,
+        Math.max(ARM_STEP_MS_FIRMWARE_MIN, Math.min(ARM_STEP_MS_FIRMWARE_MAX, Math.round(stepMs))) & 0xFF,
+        Math.max(CELL_PAUSE_FIRMWARE_MIN, Math.min(CELL_PAUSE_FIRMWARE_MAX, Math.round(cellMin))) & 0xFF,
+        Math.max(CELL_PAUSE_FIRMWARE_MIN, Math.min(CELL_PAUSE_FIRMWARE_MAX, Math.round(cellMax))) & 0xFF,
         curve & 0xFF,
-        ...poses.map(deg => Math.max(0, Math.min(180, Math.round(deg)))),
-      ]),
+        ...poseBytes,
+      ]);
+    },
     rest: () => write([PACKET.REST]),
     jog: (servo: number, delta: number, quiet = false) => write([PACKET.JOG, servo, delta & 0xFF], quiet),
     readPose: (quiet = false) => write([PACKET.POSE], quiet),
