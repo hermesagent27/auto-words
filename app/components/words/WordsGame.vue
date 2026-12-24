@@ -81,6 +81,12 @@ const armRestLocked = ref(false);
 // (a bogus random-tile swipe, or a mid-word wrong tile it has to backtrack).
 // All four knobs live in Settings and persist in the settings cookie.
 
+// Master switch. When false the arm gets straight, deterministic moves: no
+// tap-point jitter, no curve bow, no random pauses (the min of each band is
+// used), and no deliberate flubs. Picking randomly from the top 3 combinations is
+// always on, independent of this switch.
+const HUMANIZE = false;
+
 // Inter-word delay band (ms): the pause after one word finishes and the arm
 // parks at rest before the next word starts moving.
 const INTER_WORD_DEFAULT_MIN = 600;
@@ -103,7 +109,12 @@ let wordsUntilMistake = 0; // initialized to a fresh roll on first send
 
 // Slight off-straight bow added mid-segment by the firmware, signed degrees
 // on the X axis. ~2 deg reads as hand tremor, not as a rig move.
-const CURVE_DEG = 2;
+const CURVE_DEG = HUMANIZE ? 2 : 0;
+
+// Backlash deadband (deg): when an axis reverses direction the gear lash eats
+// this much travel, so the commanded target is pushed this far further in the
+// new direction. Each tile has about +/-10 deg of coverage, so it still lands.
+const BACKLASH_DEG = 10;
 
 function randInt(lo: number, hi: number): number {
   return lo + Math.floor(Math.random() * (hi - lo + 1));
@@ -148,7 +159,7 @@ function randomPoseInCellRange(cell: number): number[] | null {
   const pose = calibSavedPoses.value[cell];
   if (!pose || pose.length < SERVO_COUNT)
     return null;
-  return [0, 1, 2].map(s => pose[s]! + randInt(-2, 2));
+  return [0, 1, 2].map(s => pose[s]! + (HUMANIZE ? randInt(-2, 2) : 0));
 }
 let capturePosePending = false;
 let posesLoaded = false;
@@ -521,11 +532,27 @@ async function saveCellPose() {
  */
 function wordToPoseList(cells: number[]): number[] | null {
   const poses: number[] = [];
+  // Each word starts from the rest pose, so travel direction is measured from it.
+  const rest = calibSavedPoses.value[REST_SLOT];
+  let prev: number[] | null = rest && rest.length >= SERVO_COUNT ? rest : null;
+  const dirs = [0, 0, 0];
   for (const cell of cells) {
     const pose = randomPoseInCellRange(cell);
     if (!pose)
       return null;
-    poses.push(...pose);
+    const target = [...pose];
+    // Only X (0) and Y (2) have lash; Z (1, stylus up/down) is left alone.
+    for (const s of [0, 2]) {
+      const dir = prev ? Math.sign(pose[s]! - prev[s]!) : 0;
+      if (dir === 0)
+        continue;
+      // Compensate only on a reversal; same-direction moves are already engaged.
+      if (dirs[s] !== 0 && dir !== dirs[s])
+        target[s] = pose[s]! + dir * BACKLASH_DEG;
+      dirs[s] = dir;
+    }
+    prev = pose;
+    poses.push(...target);
   }
   return poses;
 }
@@ -603,8 +630,8 @@ function sendWordsToArm() {
   // word they belong to, on the cadence rolled below.
   const stepMs = speedPercentToStepMs(armSpeedPercent.value);
   const cellMin = interTileMinMs.value;
-  const cellMax = interTileMaxMs.value;
-  if (!wordsUntilMistake)
+  const cellMax = HUMANIZE ? interTileMaxMs.value : interTileMinMs.value;
+  if (HUMANIZE && !wordsUntilMistake)
     wordsUntilMistake = randInt(MISTAKE_EVERY_MIN, MISTAKE_EVERY_MAX);
 
   const items: ArmQueueItem[] = [];
@@ -615,7 +642,7 @@ function sendWordsToArm() {
 
     // Is THIS the word that gets flubbed? wordsUntilMistake counts REAL
     // words, not flub items, so a flub doesn't push the counter around.
-    const flubThis = wordsUntilMistake <= 1;
+    const flubThis = HUMANIZE && wordsUntilMistake <= 1;
     let playCells = cells;
     if (flubThis) {
       const style = randInt(0, 1); // style A (bogus swipe) or B (fat-finger)
@@ -628,7 +655,7 @@ function sendWordsToArm() {
             items.push({ kind: "word", stepMs, cellMinMs: cellMin, cellMaxMs: cellMax, curveDeg: CURVE_DEG, poses });
             // The bogus swipe is its own attempt, then the pause a person
             // takes after a mistyped try before starting the real word.
-            items.push({ kind: "pause", waitMs: randInt(interWordMinMs.value, interWordMaxMs.value) });
+            items.push({ kind: "pause", waitMs: HUMANIZE ? randInt(interWordMinMs.value, interWordMaxMs.value) : interWordMinMs.value });
           }
         }
       }
@@ -637,7 +664,7 @@ function sendWordsToArm() {
       }
       wordsUntilMistake = randInt(MISTAKE_EVERY_MIN, MISTAKE_EVERY_MAX);
     }
-    else {
+    else if (HUMANIZE) {
       wordsUntilMistake--;
     }
 
@@ -649,7 +676,7 @@ function sendWordsToArm() {
     }
     items.push({ kind: "word", stepMs, cellMinMs: cellMin, cellMaxMs: cellMax, curveDeg: CURVE_DEG, poses });
     if (index < plannedWordCount - 1)
-      items.push({ kind: "pause", waitMs: randInt(interWordMinMs.value, interWordMaxMs.value) });
+      items.push({ kind: "pause", waitMs: HUMANIZE ? randInt(interWordMinMs.value, interWordMaxMs.value) : interWordMinMs.value });
   });
 
   armSendQueue.push(...items);
