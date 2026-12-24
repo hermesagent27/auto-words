@@ -319,17 +319,15 @@ void discardIncoming() {
   bufLen = 0;
 }
 
-// Cubic ease-in-out on a 0..512 fixed-point t. Human motion accelerates out
+// Quadratic ease-in-out on a 0..512 fixed-point t. Human motion accelerates out
 // of a stop and decelerates into the next stop; a constant-velocity (linear)
 // drag is the bot tell. Domain: 0..255 = first half, 256..512 = second half.
-// e = 4t^2/512 low, 512-2(512-t)^2/512 high; monotone 0 -> 512.
-// v0.8.x bug: the mid branch (`>= 256`) evaluated to 256 at t=256 (should be
-// 512), so progress folded back ~halfway through every move and the arm
-// jerked BACK ~20 deg at mid-stroke on X and Y. Keep the input branch and
-// the output value on the same half.
+// e = 2t^2/512 low, 512-2(512-t)^2/512 high; monotone 0 -> 512.
+// Keep the input branch and output value on the same half so progress cannot
+// jump to the end and fold back at the midpoint on any axis.
 uint16_t easeInOut512(uint16_t t) {
   uint32_t x = t;
-  if (x <= 256) return (uint16_t)((4 * x * x) >> 9);
+  if (x <= 256) return (uint16_t)((2 * x * x) >> 9);
   uint32_t y = 512 - x;
   return (uint16_t)(512 - ((2 * y * y) >> 9));
 }
