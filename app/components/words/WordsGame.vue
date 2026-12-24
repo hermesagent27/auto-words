@@ -66,6 +66,12 @@ function stepMsToSpeedPercent(stepMs: number): number {
 }
 const armSpeedPercent = ref(ARM_SPEED_DEFAULT_PERCENT);
 
+// Motion shape toggle. true = firmware eases every move with the human cubic
+// (default, anti-bot). false = constant-velocity linear ticks, the baseline
+// debug mode for telling curve jitter from hardware deadband. Runtime-opcode
+// (PKT_EASE), no reflash. Persisted; pushed to the firmware on connect.
+const armMotionEased = ref(true);
+
 const armStatus = ref<string>("unsupported");
 const armError = ref<string | null>(null);
 // True while the arm's physical red-button rest lock is latched. Firmware
@@ -396,6 +402,14 @@ async function connectArm() {
     // Populate the live readout on connect so the Calibrate panel shows angles
     // before any jog. LIST only fills the saved table, not calibLivePose.
     await arm.send.readPose();
+    // Firmware resets to eased on every boot; re-assert the persisted choice
+    // so a linear baseline survives an arm power cycle / reconnect.
+    try {
+      await arm.send.setEasing(armMotionEased.value);
+    }
+    catch (error: unknown) {
+      armError.value = error instanceof Error ? error.message : String(error);
+    }
   }
 }
 
@@ -786,6 +800,7 @@ type PersistedSettings = {
   suggestion: SuggestionMode;
   camera: boolean;
   armSpeedPercent?: number;
+  armMotionEased?: boolean;
   interWordMinMs?: number;
   interWordMaxMs?: number;
   interTileMinMs?: number;
@@ -815,6 +830,7 @@ function readSettingsCookie(): PersistedSettings | null {
       armSpeedPercent: Number.isFinite(Number(parsed.armSpeedPercent))
         ? Math.min(100, Math.max(0, Math.round(Number(parsed.armSpeedPercent))))
         : undefined,
+      armMotionEased: parsed.armMotionEased === false ? false : undefined,
       interWordMinMs: Number.isFinite(Number(parsed.interWordMinMs)) ? Math.max(ARM_WORD_DELAY_STEP_MS, Math.round(Number(parsed.interWordMinMs))) : undefined,
       interWordMaxMs: Number.isFinite(Number(parsed.interWordMaxMs)) ? Math.max(ARM_WORD_DELAY_STEP_MS, Math.round(Number(parsed.interWordMaxMs))) : undefined,
       interTileMinMs: Number.isFinite(Number(parsed.interTileMinMs))
@@ -836,6 +852,7 @@ function persistSettings() {
     suggestion: suggestionMode.value,
     camera: cameraWanted.value,
     armSpeedPercent: armSpeedPercent.value,
+    armMotionEased: armMotionEased.value,
     interWordMinMs: interWordMinMs.value,
     interWordMaxMs: interWordMaxMs.value,
     interTileMinMs: interTileMinMs.value,
@@ -852,6 +869,21 @@ const wordToRemove = ref("");
 function applyArmSpeedPercent(value: number) {
   armSpeedPercent.value = Math.min(100, Math.max(0, Math.round(value)));
   persistSettings();
+}
+
+// Motion easing toggle. Persists immediately; pushes to the firmware live
+// when connected so the very next move uses the new curve (or linear).
+async function applyArmMotionEased(eased: boolean) {
+  armMotionEased.value = eased;
+  persistSettings();
+  if (!arm.connected)
+    return;
+  try {
+    await arm.send.setEasing(eased);
+  }
+  catch (error: unknown) {
+    armError.value = error instanceof Error ? error.message : String(error);
+  }
 }
 
 // Humanizing timing bands. Each clamps min <= max so a stale slider pair
@@ -1349,6 +1381,9 @@ onMounted(async () => {
   interWordMaxMs.value = saved?.interWordMaxMs ?? INTER_WORD_DEFAULT_MAX;
   interTileMinMs.value = saved?.interTileMinMs ?? INTER_TILE_DEFAULT_MIN;
   interTileMaxMs.value = saved?.interTileMaxMs ?? INTER_TILE_DEFAULT_MAX;
+  // Easing defaults ON (human motion); only an explicit false in the cookie
+  // switches to linear baseline.
+  armMotionEased.value = saved?.armMotionEased !== false;
   if (!cameraWanted.value) {
     statusLine.value = "Tap the camera button to start the camera";
   }
@@ -1538,6 +1573,35 @@ const calibrateLabel = computed(() =>
                 @input="applyArmSpeedPercent(Number(($event.target as HTMLInputElement).value))"
               >
               <span class="w-12 shrink-0 text-right font-mono text-xs">{{ armSpeedPercent }}%</span>
+            </div>
+            <div class="divider my-2" />
+            <p class="text-sm font-semibold">
+              Motion easing
+            </p>
+            <p class="mt-0.5 text-xs text-base-content/70">
+              Eased accelerates in/out of each move (human, default). Linear is the
+              baseline debug: constant-velocity straight ticks, for telling a curve
+              bug from hardware jitter.
+            </p>
+            <div class="mt-1 grid grid-cols-2 gap-1">
+              <button
+                type="button"
+                class="btn btn-sm"
+                :class="armMotionEased ? 'btn-primary' : 'btn-ghost'"
+                :aria-pressed="armMotionEased"
+                @click="applyArmMotionEased(true)"
+              >
+                Eased
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm"
+                :class="!armMotionEased ? 'btn-primary' : 'btn-ghost'"
+                :aria-pressed="!armMotionEased"
+                @click="applyArmMotionEased(false)"
+              >
+                Linear
+              </button>
             </div>
             <div class="divider my-2" />
             <p class="text-sm font-semibold">

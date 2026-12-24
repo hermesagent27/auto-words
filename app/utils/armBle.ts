@@ -55,6 +55,7 @@ export const PACKET = {
   LIST: 0x07,
   SET_MIN: 0x09,
   SET_MAX: 0x0A,
+  EASE: 0x0C,
 } as const;
 
 export const NOTIFY_MAGIC = 0xAA;
@@ -295,6 +296,9 @@ export function createArmBle(callbacks: ArmBleCallbacks = {}) {
     listPoses: () => write([PACKET.LIST]),
     setMin: (servo: number, deg: number) => write([PACKET.SET_MIN, servo, Math.max(0, Math.min(180, deg))]),
     setMax: (servo: number, deg: number) => write([PACKET.SET_MAX, servo, Math.max(0, Math.min(180, deg))]),
+    // Runtime easing toggle: true = eased (human cubic), false = linear
+    // (baseline debug straight-line motion). Applied immediately, no EEPROM.
+    setEasing: (eased: boolean, quiet = false) => write([PACKET.EASE, eased ? 1 : 0], quiet),
   };
 
   return {

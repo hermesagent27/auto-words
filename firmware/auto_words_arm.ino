@@ -207,6 +207,7 @@ enum PacketType : uint8_t {
   PKT_WORD_HUMAN = 0x0B,
   PKT_SET_MIN = 0x09,
   PKT_SET_MAX = 0x0A,
+  PKT_EASE = 0x0C,  // [0x0C][0|1] runtime easing toggle: 1 eased, 0 linear
 };
 
 enum NotifyType : uint8_t {
@@ -320,14 +321,25 @@ void discardIncoming() {
 
 // Cubic ease-in-out on a 0..512 fixed-point t. Human motion accelerates out
 // of a stop and decelerates into the next stop; a constant-velocity (linear)
-// drag is the bot tell. With T=512: e(t) = 4t^2 for t<256, else
-// 512-2(512-t)^2; returns 0..512.
+// drag is the bot tell. Domain: 0..255 = first half, 256..512 = second half.
+// e = 4t^2/512 low, 512-2(512-t)^2/512 high; monotone 0 -> 512.
+// v0.8.x bug: the mid branch (`>= 256`) evaluated to 256 at t=256 (should be
+// 512), so progress folded back ~halfway through every move and the arm
+// jerked BACK ~20 deg at mid-stroke on X and Y. Keep the input branch and
+// the output value on the same half.
 uint16_t easeInOut512(uint16_t t) {
   uint32_t x = t;
-  if (x < 256) return (uint16_t)((4 * x * x) >> 9);
+  if (x <= 256) return (uint16_t)((4 * x * x) >> 9);
   uint32_t y = 512 - x;
   return (uint16_t)(512 - ((2 * y * y) >> 9));
 }
+
+// Runtime easing switch (PKT_EASE). true = easeInOut512 per tick (default,
+// human motion), false = constant-velocity linear ticks. Linear is the
+// baseline-debug mode: with easing off and the bow off, the arm draws
+// straight lines so a remaining jitter is hardware (deadband/backlash),
+// not the curve.
+bool motionEased = true;
 
 // Plane-joint index the bow deflects. 0 here is X on the gantry (side-to-side
 // bow while dragging fore-aft reads as hand tremor, not a rail move); Y and Z
@@ -355,8 +367,11 @@ void moveToAbsolute(const uint8_t* pose, int8_t curveDeg) {
 
   // tick counters are 1-based so the final tick lands exactly on pose[].
   for (uint8_t t = 1; t <= maxDelta; t++) {
-    // Eased progress of the WHOLE move, 0..512 fixed point.
-    uint16_t eased = easeInOut512((uint16_t)(((uint32_t)t << 9) / maxDelta));
+    // Eased progress of the WHOLE move, 0..512 fixed point (linear ticks when
+    // motionEased is false for baseline debugging).
+    uint16_t eased = motionEased
+      ? easeInOut512((uint16_t)(((uint32_t)t << 9) / maxDelta))
+      : (uint16_t)(((uint32_t)t << 9) / maxDelta);
     // Parabolic bow peaks at 1.0 mid-move, 0 at both ends: 4t(1-t), 0..256 fp.
     uint16_t bowFp = (uint16_t)(((uint32_t)t * (maxDelta - t) * 1024UL)
                                 / ((uint32_t)maxDelta * maxDelta));
@@ -525,10 +540,11 @@ void playWordHuman(const uint8_t* poses, uint8_t count, uint16_t stepMs,
   if (!count) { moveStepMs = savedStepMs; notifyDone(); return; }
   for (uint8_t i = 0; i < count; i++) {
     if (restLocked) { goToRest(); moveStepMs = savedStepMs; notifyDone(); return; }
-    // Alternate the bow sign every segment so the path weaves instead of
-    // corkscrewing in one direction.
-    int8_t bowHere = (i & 1) ? curveDeg : -curveDeg;
-    moveToAbsolute(poses + (uint16_t)i * SERVO_COUNT, bowHere);
+    // Baseline-debug: bow forced to 0 so swipes are straight lines while the
+    // motion is being brought up. The old alternating-sign curve is disabled
+    // here; reintroduce as an app packet field once the straight path is
+    // verified clean, not before.
+    moveToAbsolute(poses + (uint16_t)i * SERVO_COUNT, 0);
     if (i + 1 < count)
       delay(randRange(cellMinMs, cellMaxMs));
   }
@@ -562,6 +578,7 @@ uint8_t expectedPacketLen() {
       return (uint8_t)(2 + SERVO_COUNT);
     case PKT_SET_MIN:
     case PKT_SET_MAX: return 3;
+    case PKT_EASE: return 2;
     case PKT_WORD:
       if (bufLen < 2) return 0;
       return (buf[1] > sizeof(buf) - 2) ? 0 : (uint8_t)(2 + buf[1]);
@@ -643,6 +660,12 @@ void handleByte(uint8_t b) {
     }
     case PKT_POSE: notifyPose(); break;
     case PKT_GOTO: goToCell(buf[1]); notifyDone(); break;
+    case PKT_EASE:
+      // Runtime easing toggle from the app settings panel. 1 = eased
+      // (human cubic), 0 = linear (baseline debug). Immediate, no EEPROM.
+      motionEased = buf[1] != 0;
+      notifyDone();
+      break;
     case PKT_SET_MIN:
     case PKT_SET_MAX: {
       uint8_t servo = buf[1];
