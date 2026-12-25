@@ -50,10 +50,6 @@
  *   a hardware interlock, not a pause.
  *
  * Packet protocol (binary, one packet per BLE write, app -> arm):
- *   [0x01][L][i0..iN]           WORD       play a word path at MOVE_STEP_MS
- *   [0x08][L][stepMs][i0..iN]   WORD_TIMED play a word path with a per-degree
- *                                          interpolation delay of stepMs ms
- *                                          (uint8, clamped 5..200 below)
  *   [0x02]             REST   move to rest pose
  *   [0x03][servo][delta] JOG  jog one servo by int8 degrees
  *   [0x04]             POSE   report the current commanded servo pose
@@ -63,16 +59,13 @@
  *                              three-angle rest pose
  *   [0x07]             LIST   report all 16 saved poses plus the rest pose,
  *                              all per-axis limits, and current rest-lock state
- *   [0x0B][L][step][cMin][cMax][arc][x,y,z x L] WORD_HUMAN humanized play:
- *                              L ABSOLUTE poses (the app picks each one at the
- *                              cell's saved pose plus a small per-visit
- *                              nudge), every move eased with a
- *                              cubic in/out curve, a slight perpendicular
- *                              bow of `arc` degrees (uint8 signed) added
- *                              mid-move so no swipe is a straight line, and
- *                              a fresh random inter-tile pause drawn from
- *                              [cMin, cMax] ms per tile (wire values are
- *                              uint8, so the max on-wire pause is 255 ms).
+ *   [0x0B][L][step][cMin][cMax][x,y,z x L] WORD_HUMAN play a word path:
+ *                              L ABSOLUTE poses (one per cell visit), played in
+ *                              order with steady straight coordinated moves at
+ *                              step ms per degree on the dominant axis, then
+ *                              park at rest.
+ *                              (cMin/cMax are accepted for wire compatibility but
+ *                              unused in core mode: no inter-tile random pause.)
  *   [0x09][servo][deg] SET_MIN set the hard lower limit (deg) for one servo
  *   [0x0A][servo][deg] SET_MAX set the hard upper limit (deg) for one servo
  *   Servo index order on the wire: 0=X, 1=Z, 2=Y
@@ -128,20 +121,13 @@ static const uint8_t FACTORY_POSES[16][SERVO_COUNT] = {
 static const uint8_t LIMIT_MIN_DEFAULT = 0;
 static const uint8_t LIMIT_MAX_DEFAULT = 180;
 
-// Motion timing. MOVE_STEP_MS is the default interpolation tick (ms per
-// eased tick); WORD_TIMED/WORD_HUMAN can override it per word within
+// Motion timing. MOVE_STEP_MS is the interpolation tick (ms per degree on the
+// dominant axis); WORD_HUMAN can override it per word within
 // MOVE_STEP_MS_MIN..MAX so the app's speed slider can't demand a rate the
 // mechanics or the HM-10 link can't take.
 static const uint16_t MOVE_STEP_MS      = 20;  // interpolation tick, default
-static const uint16_t MOVE_STEP_MS_MIN  = 5;   // WORD_TIMED clamp floor
-static const uint16_t MOVE_STEP_MS_MAX  = 200; // WORD_TIMED clamp ceiling
-// Legacy constant-rate fallback (the old WORD / WORD_TIMED packets, and the
-// pause used by GOTO); human play uses the per-word random band below.
-static const uint16_t INTER_CELL_MS     = 120;
-// Humanized per-tile pause band, clamp limits for the app-sent [cMin,cMax].
-static const uint16_t CELL_PAUSE_MS_MIN = 20;
-static const uint16_t CELL_PAUSE_MS_MAX = 255;
-static const uint16_t TAP_DWELL_MS      = 80;  // dwell at final touch of a cell
+static const uint16_t MOVE_STEP_MS_MIN  = 5;   // WORD_HUMAN clamp floor
+static const uint16_t MOVE_STEP_MS_MAX  = 200; // WORD_HUMAN clamp ceiling
 static const uint16_t REST_TIMEOUT_MS   = 1500;
 
 // BLE UART. HM-10-class modules default to 9600 baud; the app writes packets
@@ -156,14 +142,6 @@ static const uint32_t USB_BAUD = 115200;
 // Buzzer greeting on boot/BLE-ready: one short beep.
 static const uint16_t BEEP_FREQ_HZ = 2000;
 static const uint16_t BEEP_MS      = 120;
-
-// Jog "kick": a 1-degree step is ~10 us of pulse width, which is inside the
-// deadband / static friction of these servos, so single-degree jogs often
-// don't move until later moves stack up. Each jog briefly overshoots past the
-// target in the jog direction, then settles on the exact angle. Tune or set
-// JOG_KICK_US to 0 to disable.
-static const uint8_t  JOG_KICK_US = 25;
-static const uint16_t JOG_KICK_MS = 50;
 
 // Button debounce.
 static const uint16_t BTN_DEBOUNCE_MS = 50;
@@ -196,18 +174,15 @@ static const uint16_t EEPROM_LIMIT_MAGIC_ADDR = EEPROM_LIMIT_BASE + 2 * SERVO_CO
 uint16_t moveStepMs = MOVE_STEP_MS;
 
 enum PacketType : uint8_t {
-  PKT_WORD = 0x01,
   PKT_REST = 0x02,
   PKT_JOG  = 0x03,
   PKT_POSE = 0x04,
   PKT_GOTO = 0x05,
   PKT_SAVE = 0x06,
   PKT_LIST = 0x07,
-  PKT_WORD_TIMED = 0x08,
   PKT_WORD_HUMAN = 0x0B,
   PKT_SET_MIN = 0x09,
   PKT_SET_MAX = 0x0A,
-  PKT_EASE = 0x0C,  // [0x0C][0|1] runtime easing toggle: 1 eased, 0 linear
 };
 
 enum NotifyType : uint8_t {
@@ -257,103 +232,29 @@ unsigned long lastNotifyMs = 0;
 
 // ---------------------------------------------------------------------------
 
+// Forward declarations: jogServoTo and the packet parser call these before
+// their definitions below.
+void notifyPose();
+extern uint8_t bufLen;
+void discardIncoming();
+
+// ---------------------------------------------------------------------------
+// CORE MOTION. One idea: coordinated straight moves between poses at a steady
+// rate. No easing curve, no bow, no kick, no jitter. Every axis starts and
+// ends together (constant angular velocity), so the stylus tracks a straight
+// line in joint space. moveStepMs is the ms-per-tick rate; one tick = 1
+// degree on the dominant axis.
+
 void writeServo(uint8_t idx, uint8_t deg) {
   if (deg < servoMin[idx]) deg = servoMin[idx];
   if (deg > servoMax[idx]) deg = servoMax[idx];
   servos[idx].write(deg);
 }
 
-uint16_t degToUs(uint8_t deg) {
-  return 544 + (uint32_t)deg * (2400 - 544) / 180;
-}
-
-// Forward declarations: jog uses moveToAbsolute and notifyPose, both defined later.
-void moveToAbsolute(const uint8_t* pose, int8_t curveDeg);
-void notifyPose();
-
-void jogServoTo(uint8_t idx, uint8_t deg, int8_t dir) {
-  // Respect the same hard min/max the pose writer uses, so jogging cannot
-  // drive an axis past its configured limit.
-  if (deg < servoMin[idx]) deg = servoMin[idx];
-  if (deg > servoMax[idx]) deg = servoMax[idx];
-  if (deg == currentPose[idx]) return;
-
-  // Jog eases through moveToAbsolute like a word move does; a direct
-  // writeMicroseconds slams at full servo speed and is the "jumpy" jog
-  // Tristan flagged. The 1-degree deadband the old JOG_KICK forced through
-  // does not apply here: an eased ramp writes one tick per degree, so the
-  // servo is already moving by the time it would matter. The old pre-kick
-  // pulse (absolute target + overshoot, BEFORE the eased start) would itself
-  // slam from the current pose baseline, so it is gone; JOG_KICK_US/_MS are
-  // kept only as a documented tuning spot if a future move needs them.
-  (void)dir;
-  uint8_t pose[SERVO_COUNT];
-  for (uint8_t i = 0; i < SERVO_COUNT; i++) pose[i] = currentPose[i];
-  pose[idx] = deg;
-  moveToAbsolute(pose, 0);
-  // Report the landed angles after every jog (tap or hold-tick) so the app's
-  // live readout tracks the arm without the app having to time a POSE request
-  // around the eased move. A hold sends one POSE per tick; NOTIFY_PACE_MS in
-  // notifyBytes() spaces them so the HM-10 TX buffer doesn't drop bytes.
-  notifyPose();
-}
-
-void writePose(const uint8_t* pose) {
-  for (uint8_t i = 0; i < SERVO_COUNT; i++) {
-    uint8_t clamped = pose[i];
-    if (clamped < servoMin[i]) clamped = servoMin[i];
-    if (clamped > servoMax[i]) clamped = servoMax[i];
-    currentPose[i] = clamped;
-    writeServo(i, clamped);
-  }
-}
-
-// Packets that arrive while the arm is mid-move can't be serviced (moves block)
-// and the 64-byte UART buffer overflows, silently dropping bytes. The parser
-// then mis-frames the stream and treats payload bytes (cell indices, jog
-// deltas) as opcodes, firing random JOG/GOTO/SAVE commands. Drop everything
-// received during a move instead; the app gets DONE when the arm is ready.
-extern uint8_t bufLen;
-void discardIncoming() {
-  while (Serial.available()) Serial.read();
-  bufLen = 0;
-}
-
-// Quadratic ease-in-out on a 0..512 fixed-point t. Human motion accelerates out
-// of a stop and decelerates into the next stop; a constant-velocity (linear)
-// drag is the bot tell. Domain: 0..255 = first half, 256..512 = second half.
-// e = 2t^2/512 low, 512-2(512-t)^2/512 high; monotone 0 -> 512.
-// Keep the input branch and output value on the same half so progress cannot
-// jump to the end and fold back at the midpoint on any axis.
-uint16_t easeInOut512(uint16_t t) {
-  uint32_t x = t;
-  if (x <= 256) return (uint16_t)((2 * x * x) >> 9);
-  uint32_t y = 512 - x;
-  return (uint16_t)(512 - ((2 * y * y) >> 9));
-}
-
-// Runtime easing switch (PKT_EASE). true = easeInOut512 per tick (default,
-// human motion), false = constant-velocity linear ticks. Linear is the
-// baseline-debug mode: with easing off and the bow off, the arm draws
-// straight lines so a remaining jitter is hardware (deadband/backlash),
-// not the curve.
-bool motionEased = true;
-
-// Plane-joint index the bow deflects. 0 here is X on the gantry (side-to-side
-// bow while dragging fore-aft reads as hand tremor, not a rail move); Y and Z
-// moves keep a straight line so lift-off and drop-in stay square. Must be
-// declared before moveToAbsolute uses it.
-static const uint8_t PLANE_BOW_SERVO = 0;
-
-// Coordinated eased move with an optional curve bow. Every joint still starts
-// and ends on the SAME tick (a 30-deg X move and a 4-deg Z move finish
-// together), but per-tick progress runs through easeInOut512 so the stylus
-// eases out of each tile and into the next instead of stepping at constant
-// velocity. curveDeg adds a slight perpendicular deflection (a parabola
-// peaking mid-move) to the two plane joints so no swipe is a straight line.
-// Inrush stays bounded because the eased slope peaks at 2 deg/tick on the
-// dominant joint only for one tick near mid-move.
-void moveToAbsolute(const uint8_t* pose, int8_t curveDeg) {
+// Move every axis linearly from currentPose to pose[] over maxDelta ticks.
+// Integer math only; the dominant axis advances exactly 1 deg/tick, the
+// others are proportionally spread so they land on the final tick together.
+void moveToAbsolute(const uint8_t* pose) {
   uint8_t start[SERVO_COUNT];
   uint8_t maxDelta = 0;
   for (uint8_t i = 0; i < SERVO_COUNT; i++) {
@@ -363,22 +264,11 @@ void moveToAbsolute(const uint8_t* pose, int8_t curveDeg) {
   }
   if (!maxDelta) return;
 
-  // tick counters are 1-based so the final tick lands exactly on pose[].
   for (uint8_t t = 1; t <= maxDelta; t++) {
-    // Eased progress of the WHOLE move, 0..512 fixed point (linear ticks when
-    // motionEased is false for baseline debugging).
-    uint16_t eased = motionEased
-      ? easeInOut512((uint16_t)(((uint32_t)t << 9) / maxDelta))
-      : (uint16_t)(((uint32_t)t << 9) / maxDelta);
-    // Parabolic bow peaks at 1.0 mid-move, 0 at both ends: 4t(1-t), 0..256 fp.
-    uint16_t bowFp = (uint16_t)(((uint32_t)t * (maxDelta - t) * 1024UL)
-                                / ((uint32_t)maxDelta * maxDelta));
-    int16_t bow = (int16_t)((curveDeg * (int32_t)bowFp) >> 8);
     for (uint8_t i = 0; i < SERVO_COUNT; i++) {
       int16_t delta = (int16_t)pose[i] - (int16_t)start[i];
-      // eased/512 replaces the old linear t/maxDelta fraction.
-      int16_t stepped = (int16_t)(((int32_t)delta * eased) >> 9);
-      int16_t next = (int16_t)start[i] + stepped + (i == PLANE_BOW_SERVO && curveDeg ? bow : 0);
+      int16_t stepped = (int16_t)(((int32_t)delta * t) / maxDelta);
+      int16_t next = (int16_t)start[i] + stepped;
       if (delta > 0 && next > (int16_t)pose[i]) next = (int16_t)pose[i];
       if (delta < 0 && next < (int16_t)pose[i]) next = (int16_t)pose[i];
       if ((uint8_t)next != currentPose[i]) {
@@ -395,6 +285,19 @@ uint16_t clampMoveStepMs(uint16_t stepMs) {
   if (stepMs < MOVE_STEP_MS_MIN) return MOVE_STEP_MS_MIN;
   if (stepMs > MOVE_STEP_MS_MAX) return MOVE_STEP_MS_MAX;
   return stepMs;
+}
+
+// Jog one axis to an absolute angle via the same coordinated steady move
+// word play uses, then report the landed pose so the app readout tracks it.
+void jogServoTo(uint8_t idx, uint8_t deg) {
+  if (deg < servoMin[idx]) deg = servoMin[idx];
+  if (deg > servoMax[idx]) deg = servoMax[idx];
+  if (deg == currentPose[idx]) return;
+  uint8_t pose[SERVO_COUNT];
+  for (uint8_t i = 0; i < SERVO_COUNT; i++) pose[i] = currentPose[i];
+  pose[idx] = deg;
+  moveToAbsolute(pose);
+  notifyPose();
 }
 
 void notifyBytes(const uint8_t* bytes, uint8_t len) {
@@ -480,73 +383,32 @@ void saveLimitToEeprom(uint8_t servo) {
 }
 
 void goToRest() {
-  moveToAbsolute(restPose, 0);
+  moveToAbsolute(restPose);
 }
 
 void goToCell(uint8_t cell) {
   if (cell == REST_SLOT) { goToRest(); return; }
   if (cell >= CELL_COUNT) return;
-  // GOTO (and legacy WORD play) targets the cell's one saved pose.
-  moveToAbsolute(cellPoses[cell], 0);
+  // GOTO targets the cell's one saved pose.
+  moveToAbsolute(cellPoses[cell]);
 }
 
-// playWord: legacy cell-index path (WORD, WORD_TIMED). Cells play through
-// their single saved pose; humanized jittered play goes through
-// playWordHuman below.
-void playWord(const uint8_t* cells, uint8_t count, uint16_t stepMs) {
-  // Snapshot per-word timing: a slider change mid-word mustn't alter the
-  // in-flight rate, and word moves run at the per-word step delay.
-  uint16_t savedStepMs = moveStepMs;
-  moveStepMs = clampMoveStepMs(stepMs);
-
-  if (!count) { moveStepMs = savedStepMs; notifyDone(); return; }
-  for (uint8_t i = 0; i < count; i++) {
-    // Bail mid-word if the operator slams the rest lock.
-    if (restLocked) { goToRest(); moveStepMs = savedStepMs; notifyDone(); return; }
-    uint8_t cell = cells[i];
-    if (cell >= CELL_COUNT) continue;
-    goToCell(cell);
-    delay(INTER_CELL_MS);
-  }
-  delay(TAP_DWELL_MS);
-  goToRest();
-  moveStepMs = savedStepMs;
-  notifyDone();
-}
-
-// playWordHuman: WORD_HUMAN. The app already turned each cell visit into an
-// absolute XYZ pose (the cell's saved pose plus a small per-visit nudge), so
-// this plays a list of poses; the human layer the
-// firmware adds on top is the eased per-tick motion, a slight perpendicular
-// bow (curve, signed degrees) on every segment so no swipe is a straight
-// line, and a fresh uniform-random inter-tile pause inside [cellMinMs,
-// cellMaxMs] drawn per tile. Random runs off a seed the app never controls
-// (ISR jitter on an unconnected analog pin).
-uint16_t randRange(uint16_t lo, uint16_t hi) {
-  if (lo > hi) { uint16_t t = lo; lo = hi; hi = t; }
-  if (lo < CELL_PAUSE_MS_MIN) lo = CELL_PAUSE_MS_MIN;
-  if (hi > CELL_PAUSE_MS_MAX) hi = CELL_PAUSE_MS_MAX;
-  if (lo >= hi) return lo;
-  return lo + (uint16_t)(random((long)(hi - lo + 1)));
-}
-
+// playWordHuman: WORD_HUMAN. The app sends L absolute XYZ poses (one per
+// cell visit); the firmware plays them in order at stepMs per tick, then
+// parks at rest. Steady straight moves only: no easing, no bow, no dwell, no
+// pauses.
 void playWordHuman(const uint8_t* poses, uint8_t count, uint16_t stepMs,
-                   uint16_t cellMinMs, uint16_t cellMaxMs, int8_t curveDeg) {
+                   uint16_t cellMinMs, uint16_t cellMaxMs) {
   uint16_t savedStepMs = moveStepMs;
   moveStepMs = clampMoveStepMs(stepMs);
+  (void)cellMinMs;  // kept on the wire for compatibility; unused in core mode
+  (void)cellMaxMs;
 
   if (!count) { moveStepMs = savedStepMs; notifyDone(); return; }
   for (uint8_t i = 0; i < count; i++) {
     if (restLocked) { goToRest(); moveStepMs = savedStepMs; notifyDone(); return; }
-    // Baseline-debug: bow forced to 0 so swipes are straight lines while the
-    // motion is being brought up. The old alternating-sign curve is disabled
-    // here; reintroduce as an app packet field once the straight path is
-    // verified clean, not before.
-    moveToAbsolute(poses + (uint16_t)i * SERVO_COUNT, 0);
-    if (i + 1 < count)
-      delay(randRange(cellMinMs, cellMaxMs));
+    moveToAbsolute(poses + (uint16_t)i * SERVO_COUNT);
   }
-  delay(TAP_DWELL_MS);
   goToRest();
   moveStepMs = savedStepMs;
   notifyDone();
@@ -559,6 +421,16 @@ void playWordHuman(const uint8_t* poses, uint8_t count, uint16_t stepMs,
 uint8_t buf[128];
 uint8_t bufLen = 0;
 unsigned long lastByteMs = 0;
+
+// Packets that arrive while the arm is mid-move can't be serviced (moves block)
+// and the 64-byte UART buffer overflows, silently dropping bytes. The parser
+// then mis-frames the stream and treats payload bytes (cell indices, jog
+// deltas) as opcodes, firing random JOG/GOTO/SAVE commands. Drop everything
+// received during a move instead; the app gets DONE when the arm is ready.
+void discardIncoming() {
+  while (Serial.available()) Serial.read();
+  bufLen = 0;
+}
 
 // Max gap between bytes of one packet before the partial buffer is dropped.
 static const uint16_t PACKET_TIMEOUT_MS = 200;
@@ -576,20 +448,11 @@ uint8_t expectedPacketLen() {
       return (uint8_t)(2 + SERVO_COUNT);
     case PKT_SET_MIN:
     case PKT_SET_MAX: return 3;
-    case PKT_EASE: return 2;
-    case PKT_WORD:
-      if (bufLen < 2) return 0;
-      return (buf[1] > sizeof(buf) - 2) ? 0 : (uint8_t)(2 + buf[1]);
-    case PKT_WORD_TIMED:
-      if (bufLen < 2) return 0;
-      // stepMs byte + L cell indices must still fit the buffer.
-      return (buf[1] > sizeof(buf) - 3) ? 0 : (uint8_t)(3 + buf[1]);
     case PKT_WORD_HUMAN:
       if (bufLen < 2) return 0;
-      // opcode + 5-byte header (L, stepMs, cellMin, cellMax, curve)
-      // + 3 bytes per pose.
+      // opcode + 4-byte header (L, stepMs, cellMin, cellMax) + 3 bytes/pose.
       {
-        uint16_t total = (uint16_t)6 + (uint16_t)buf[1] * SERVO_COUNT;
+        uint16_t total = (uint16_t)5 + (uint16_t)buf[1] * SERVO_COUNT;
         if (total > sizeof(buf)) return 0;
         return (uint8_t)total;
       }
@@ -610,9 +473,9 @@ void handleByte(uint8_t b) {
 
   uint8_t need = expectedPacketLen();
   if (need == 0) {
-    // Unknown opcode or oversize WORD: drop. A WORD-family header still
+    // Unknown opcode or oversize packet: drop. A WORD_HUMAN header still
     // waiting for its length byte keeps buffering.
-    if ((type == PKT_WORD || type == PKT_WORD_TIMED || type == PKT_WORD_HUMAN) && bufLen < 2) return;
+    if (type == PKT_WORD_HUMAN && bufLen < 2) return;
     // Resync hard on malformed/oversize packets so payload bytes cannot be
     // re-read as fresh opcodes.
     discardIncoming();
@@ -636,10 +499,8 @@ void handleByte(uint8_t b) {
   }
 
   switch (type) {
-    case PKT_WORD: playWord(buf + 2, buf[1], MOVE_STEP_MS); break;
-    case PKT_WORD_TIMED: playWord(buf + 3, buf[1], buf[2]); break;
     case PKT_WORD_HUMAN:
-      playWordHuman(buf + 6, buf[1], buf[2], buf[3], buf[4], (int8_t)buf[5]);
+      playWordHuman(buf + 5, buf[1], buf[2], buf[3], buf[4]);
       break;
     case PKT_REST: goToRest(); notifyDone(); break;
     case PKT_JOG: {
@@ -652,18 +513,12 @@ void handleByte(uint8_t b) {
         // Do NOT pre-write currentPose here: moveToAbsolute eases FROM
         // currentPose TO the target, so writing the target first would zero
         // the delta and the jog would do nothing (the v0.7.3 jog-dead bug).
-        jogServoTo(servo, (uint8_t)next, delta > 0 ? 1 : (delta < 0 ? -1 : 0));
+        jogServoTo(servo, (uint8_t)next);
       }
       break;
     }
     case PKT_POSE: notifyPose(); break;
     case PKT_GOTO: goToCell(buf[1]); notifyDone(); break;
-    case PKT_EASE:
-      // Runtime easing toggle from the app settings panel. 1 = eased
-      // (human cubic), 0 = linear (baseline debug). Immediate, no EEPROM.
-      motionEased = buf[1] != 0;
-      notifyDone();
-      break;
     case PKT_SET_MIN:
     case PKT_SET_MAX: {
       uint8_t servo = buf[1];
@@ -736,10 +591,6 @@ void beep() {
 void setup() {
   pinMode(PIN_BTN_REST, INPUT_PULLUP);
   pinMode(PIN_BUZZER, OUTPUT);
-
-  // Seed the human-random pool off an unconnected analog pin so boot-to-boot
-  // timing jitter makes the inter-tile pauses and curve signs non-repeatable.
-  randomSeed(analogRead(A3));
 
   Serial.begin(BLE_BAUD);
   if (USB_DEBUG) Serial.begin(USB_BAUD);  // only valid with BLE unplugged

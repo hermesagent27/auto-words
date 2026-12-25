@@ -6,15 +6,14 @@
  * read/write/notify characteristic carrying our packet protocol.
  *
  * Packet bytes (one packet per write, app -> arm):
- *   [0x01][L][i0..iN]           WORD       play a word path at the firmware's default rate
- *   [0x08][L][stepMs][i0..iN]   WORD_TIMED play a word path, per-degree interpolation delay
- *                                          stepMs (uint8, 10..100ms by app slider; clamped there)
- *   [0x0B][L][step][cMin][cMax][arc][x,y,z x L]  WORD_HUMAN
- *                                          humanized play: L ABSOLUTE XYZ poses
- *                                          (already jittered inside each cell's calibrated
- *                                          range by the app), per-tick cubic ease, slight
- *                                          perpendicular bow (arc uint8 signed degrees),
- *                                          random inter-tile pause in [cMin, cMax] each tile.
+ *   [0x0B][L][step][cMin][cMax][x,y,z x L]  WORD_HUMAN
+ *                                          play: L ABSOLUTE XYZ poses (one per
+ *                                          cell visit, already direction-corrected
+ *                                          by the app), played in order with steady
+ *                                          straight coordinated moves at step ms per
+ *                                          degree on the dominant axis, then park at
+ *                                          rest. cMin/cMax are accepted for wire
+ *                                          compatibility but unused by the firmware.
  *   [0x02]             REST   move to rest pose
  *   [0x03][servo][delta] JOG   jog one servo, delta is int8 degrees
  *   [0x04]             POSE   request the current servo pose report
@@ -44,8 +43,6 @@ export const ARM_SERVICE_UUID = "0000ffe0-0000-1000-8000-00805f9b34fb";
 export const ARM_CHARACTERISTIC_UUID = "0000ffe1-0000-1000-8000-00805f9b34fb";
 
 export const PACKET = {
-  WORD: 0x01,
-  WORD_TIMED: 0x08,
   WORD_HUMAN: 0x0B,
   REST: 0x02,
   JOG: 0x03,
@@ -55,7 +52,6 @@ export const PACKET = {
   LIST: 0x07,
   SET_MIN: 0x09,
   SET_MAX: 0x0A,
-  EASE: 0x0C,
 } as const;
 
 export const NOTIFY_MAGIC = 0xAA;
@@ -67,7 +63,7 @@ export const NOTIFY = {
   LIMITS: 0x08,
 } as const;
 
-// Interpolation step-delay bounds the firmware honors on WORD_TIMED. Kept in
+// Interpolation step-delay bounds the firmware honors on WORD_HUMAN. Kept in
 // sync with clampMoveStepMs() in auto_words_arm.ino.
 export const ARM_STEP_MS_FIRMWARE_MIN = 5;
 export const ARM_STEP_MS_FIRMWARE_MAX = 200;
@@ -80,7 +76,7 @@ export const CELL_PAUSE_FIRMWARE_MIN = 20;
 // WORD_HUMAN encodes cMin/cMax as uint8, so on-wire max is 255 ms.
 export const CELL_PAUSE_FIRMWARE_MAX = 255;
 // Firmware RX buffer is 128 bytes and WORD_HUMAN uses:
-// [opcode][L][step][cMin][cMax][curve][x,y,z x L] -> 6 + 3L bytes.
+// [opcode][L][step][cMin][cMax][x,y,z x L] -> 5 + 3L bytes.
 export const WORD_HUMAN_FIRMWARE_MAX_POSES = 40;
 
 export type ArmStatus = "unsupported" | "disconnected" | "connecting" | "connected";
@@ -254,19 +250,10 @@ export function createArmBle(callbacks: ArmBleCallbacks = {}) {
   }
 
   const send = {
-    word: (indices: number[]) => write([PACKET.WORD, indices.length, ...indices]),
-    // First queue element carries the per-word slew rate (ms per 1-degree step);
-    // the firmware clamps it into ARM_STEP_MS_FIRMWARE_* bounds. Callers always
-    // pass [stepMs, ...cells]; the guard just satisfies noUncheckedIndexedAccess.
-    wordTimed: (indices: number[]) => {
-      const stepMs = indices[0] ?? ARM_STEP_MS_FIRMWARE_MIN;
-      return write([PACKET.WORD_TIMED, indices.length - 1, stepMs, ...indices.slice(1)]);
-    },
-    // Humanized play: poses is L absolute [x,y,z] triples (each already
-    // jittered inside its cell's range by the caller); the firmware eases
-    // every move, bows the path by `curve` degrees (uint8 signed), and picks
-    // a fresh random inter-tile pause inside [cellMin, cellMax] per tile.
-    wordHuman: (stepMs: number, cellMin: number, cellMax: number, curve: number, poses: number[]) => {
+    // Core play: poses is L absolute [x,y,z] triples (each already
+    // direction-corrected by the caller); the firmware plays them in order at
+    // stepMs per degree on the dominant axis, then parks at rest.
+    wordHuman: (stepMs: number, cellMin: number, cellMax: number, poses: number[]) => {
       const poseCount = Math.floor(poses.length / SERVO_COUNT);
       if (poseCount > WORD_HUMAN_FIRMWARE_MAX_POSES) {
         throw new Error(
@@ -282,7 +269,6 @@ export function createArmBle(callbacks: ArmBleCallbacks = {}) {
         Math.max(ARM_STEP_MS_FIRMWARE_MIN, Math.min(ARM_STEP_MS_FIRMWARE_MAX, Math.round(stepMs))) & 0xFF,
         Math.max(CELL_PAUSE_FIRMWARE_MIN, Math.min(CELL_PAUSE_FIRMWARE_MAX, Math.round(cellMin))) & 0xFF,
         Math.max(CELL_PAUSE_FIRMWARE_MIN, Math.min(CELL_PAUSE_FIRMWARE_MAX, Math.round(cellMax))) & 0xFF,
-        curve & 0xFF,
         ...poseBytes,
       ]);
     },
@@ -296,9 +282,6 @@ export function createArmBle(callbacks: ArmBleCallbacks = {}) {
     listPoses: () => write([PACKET.LIST]),
     setMin: (servo: number, deg: number) => write([PACKET.SET_MIN, servo, Math.max(0, Math.min(180, deg))]),
     setMax: (servo: number, deg: number) => write([PACKET.SET_MAX, servo, Math.max(0, Math.min(180, deg))]),
-    // Runtime easing toggle: true = eased (human cubic), false = linear
-    // (baseline debug straight-line motion). Applied immediately, no EEPROM.
-    setEasing: (eased: boolean, quiet = false) => write([PACKET.EASE, eased ? 1 : 0], quiet),
   };
 
   return {

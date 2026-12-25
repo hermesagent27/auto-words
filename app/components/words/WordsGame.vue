@@ -3,7 +3,7 @@ import type { Point } from "~/utils/boardGeometry";
 import type { ScoredWord, SuggestionMode, Tile } from "~/utils/solver";
 
 import { readBoardAtCorners, warmupOcr } from "~/composables/useOcr";
-import { CELL_COUNT, CELL_PAUSE_FIRMWARE_MAX, CELL_PAUSE_FIRMWARE_MIN, createArmBle, REST_SLOT, SERVO_COUNT } from "~/utils/armBle";
+import { CELL_COUNT, createArmBle, REST_SLOT, SERVO_COUNT } from "~/utils/armBle";
 import { projectBoardPoint } from "~/utils/boardGeometry";
 import { createBoardConsensus, createWordChangeMonitor, currentConfirmedBoard, hasEnoughReadableTiles } from "~/utils/consensus";
 import { predictPathPosition, suggestedCombinations } from "~/utils/solver";
@@ -55,7 +55,6 @@ let scanContext: CanvasRenderingContext2D | null = null;
 const ARM_SPEED_SLOWEST_STEP_MS = 60;
 const ARM_SPEED_FASTEST_STEP_MS = 10;
 const ARM_SPEED_DEFAULT_PERCENT = 52; // 52% ~= the firmware's old 20 ms stock rate
-const ARM_WORD_DELAY_STEP_MS = 50;
 
 function speedPercentToStepMs(percent: number): number {
   const clamped = Math.min(100, Math.max(0, Math.round(percent)));
@@ -66,11 +65,21 @@ function stepMsToSpeedPercent(stepMs: number): number {
 }
 const armSpeedPercent = ref(ARM_SPEED_DEFAULT_PERCENT);
 
-// Motion shape toggle. true = firmware eases every move with the human cubic
-// (default, anti-bot). false = constant-velocity linear ticks, the baseline
-// debug mode for telling curve jitter from hardware deadband. Runtime-opcode
-// (PKT_EASE), no reflash. Persisted; pushed to the firmware on connect.
-const armMotionEased = ref(true);
+// Approach-direction degrees (app-side, servo degrees). When a word step
+// arrives at a cell from one board direction, the app adds this many degrees
+// on that plane axis to the cell's exact saved pose so the arm pushes through
+// the dead space it would otherwise leave short. X carries the left/right
+// pairs, Y the top/bottom pairs; Z (stylus up/down) is never touched.
+const DIR_DEG_MIN = -20;
+const DIR_DEG_MAX = 20;
+const DIR_X_FROM_LEFT_DEG = 0;
+const DIR_X_FROM_RIGHT_DEG = 0;
+const DIR_Y_FROM_TOP_DEG = 0;
+const DIR_Y_FROM_BOTTOM_DEG = 0;
+const dirXFromLeftDeg = ref(DIR_X_FROM_LEFT_DEG);
+const dirXFromRightDeg = ref(DIR_X_FROM_RIGHT_DEG);
+const dirYFromTopDeg = ref(DIR_Y_FROM_TOP_DEG);
+const dirYFromBottomDeg = ref(DIR_Y_FROM_BOTTOM_DEG);
 
 const armStatus = ref<string>("unsupported");
 const armError = ref<string | null>(null);
@@ -78,72 +87,17 @@ const armError = ref<string | null>(null);
 // drops motion packets in this state, so the UI must surface it.
 const armRestLocked = ref(false);
 
-// ---------------------------------------------------------------------------
-// Humanizing. The goal is that a watcher cannot tell the gantry from a person
-// dragging a finger: the tapped point inside each tile is random per visit,
-// every move eases in/out and bows slightly off a straight line, the pause
-// between tiles and between words is a fresh random in its [min, max] band,
-// and once every MISTAKE_EVERY_MIN..MAX words the app deliberately flubs one
-// (a bogus random-tile swipe, or a mid-word wrong tile it has to backtrack).
-// All four knobs live in Settings and persist in the settings cookie.
-
-// Master switch. When false the arm gets straight, deterministic moves: no
-// tap-point jitter, no curve bow, no random pauses (the min of each band is
-// used), and no deliberate flubs. Picking randomly from the top 3 combinations is
-// always on, independent of this switch.
-const HUMANIZE = false;
-
-// Inter-word delay band (ms): the pause after one word finishes and the arm
-// parks at rest before the next word starts moving.
-const INTER_WORD_DEFAULT_MIN = 600;
-const INTER_WORD_DEFAULT_MAX = 1500;
-const interWordMinMs = ref(INTER_WORD_DEFAULT_MIN);
-const interWordMaxMs = ref(INTER_WORD_DEFAULT_MAX);
-
-// Inter-tile delay band (ms): sent per word as [min, max]; the firmware draws
-// a fresh uniform random in the band before moving to each next tile.
-const INTER_TILE_DEFAULT_MIN = 60;
-const INTER_TILE_DEFAULT_MAX = 220;
-const interTileMinMs = ref(INTER_TILE_DEFAULT_MIN);
-const interTileMaxMs = ref(INTER_TILE_DEFAULT_MAX);
-
-// Deliberate flub frequency: after each clean word, the next flub lands this
-// many words out, uniform in [MISTAKE_EVERY_MIN, MISTAKE_EVERY_MAX].
-const MISTAKE_EVERY_MIN = 3;
-const MISTAKE_EVERY_MAX = 7;
-let wordsUntilMistake = 0; // initialized to a fresh roll on first send
-
-// Slight off-straight bow added mid-segment by the firmware, signed degrees
-// on the X axis. ~2 deg reads as hand tremor, not as a rig move.
-const CURVE_DEG = HUMANIZE ? 2 : 0;
-
-// Backlash deadband (deg): when an axis reverses direction the gear lash eats
-// this much travel, so the commanded target is pushed this far further in the
-// new direction. Each tile has about +/-10 deg of coverage, so it still lands.
-const BACKLASH_DEG = 10;
-
-function randInt(lo: number, hi: number): number {
-  return lo + Math.floor(Math.random() * (hi - lo + 1));
-}
-function wait(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
 /**
- * One queued arm move: either a word to PLAY (absolute XYZ poses, already
- * jittered inside each cell's calibrated range) or a PAUSE (waitMs).
+ * One queued arm word to play: absolute XYZ poses at a steady stepMs per
+ * degree. Words run back-to-back; the firmware parks at rest after each.
  */
-type ArmQueueItem
-  = | { kind: "word"; stepMs: number; cellMinMs: number; cellMaxMs: number; curveDeg: number; poses: number[] }
-    | { kind: "pause"; waitMs: number };
+type ArmQueueItem = { kind: "word"; stepMs: number; cellMinMs: number; cellMaxMs: number; poses: number[] };
 const armSendQueue: ArmQueueItem[] = [];
 let armSending = false;
 let armDoneTimeout: ReturnType<typeof setTimeout> | null = null;
 const ARM_DONE_TIMEOUT_MIN_MS = 20000;
 const ARM_DONE_TIMEOUT_MARGIN_MS = 5000;
 const ARM_DONE_TIMEOUT_MAX_MS = 180000;
-// Keep in sync with TAP_DWELL_MS in firmware/auto_words_arm.ino.
-const ARM_FIRMWARE_TAP_DWELL_MS = 80;
 
 const armBleSupported = ref(false);
 const calibrateOpen = ref(false);
@@ -161,16 +115,15 @@ const calibSavedPoses = ref<Record<number, number[]>>({});
 const calibLimits = ref<Record<number, { min: number; max: number }>>({});
 
 /**
- * The touch point for one visit of one cell: the cell's single saved pose
- * plus a fresh uniform-random nudge of ±2deg per axis (the tap is a point,
- * not an exact repeat). Returns null while no pose is saved; the rest slot
- * (16) returns null so callers only use this for real cells.
+ * The touch point for one cell visit: the cell's exact saved pose. Returns
+ * null while no pose is saved; the rest slot (16) returns null so callers
+ * only use this for real cells. Core mode: no per-visit nudge, no jitter.
  */
-function randomPoseInCellRange(cell: number): number[] | null {
+function cellTapPose(cell: number): number[] | null {
   const pose = calibSavedPoses.value[cell];
   if (!pose || pose.length < SERVO_COUNT)
     return null;
-  return [0, 1, 2].map(s => pose[s]! + (HUMANIZE ? randInt(-2, 2) : 0));
+  return pose.slice(0, SERVO_COUNT);
 }
 let capturePosePending = false;
 let posesLoaded = false;
@@ -257,15 +210,8 @@ async function armSendNext(): Promise<void> {
     finishPlayback();
     return;
   }
-  // Inter-word pause: the arm is parked at rest after the previous word; hold
-  // for a fresh random in the [min, max] band, then move on to the next word.
-  if (next.kind === "pause") {
-    await wait(next.waitMs);
-    void armSendNext();
-    return;
-  }
   try {
-    await arm.send.wordHuman(next.stepMs, next.cellMinMs, next.cellMaxMs, next.curveDeg, next.poses);
+    await arm.send.wordHuman(next.stepMs, next.cellMinMs, next.cellMaxMs, next.poses);
     if (armDoneTimeout !== null)
       clearTimeout(armDoneTimeout);
     const timeoutMs = estimateWordTimeoutMs(next);
@@ -284,39 +230,6 @@ async function armSendNext(): Promise<void> {
 function currentCellIndices(word: ScoredWord, previous: ScoredWord[]): number[] {
   return predictPathPosition(word.path, previous.map(p => p.path))
     .map(step => step.row * 4 + step.col);
-}
-
-/**
- * Insert intermediate cell stops between far-apart cells so the miniArm's
- * stylus doesn't arc upward and lift off the screen during long joint-space
- * moves. The firmware plays every cell it's handed, so these via-points act
- * as low-altitude waypoints without any firmware change.
- *
- * Threshold: a Manhattan distance of 3 or more steps on the 4x4 grid gets a
- * midpoint. (Rows and cols are both 0..3, so max possible distance is 6.)
- */
-function withViaPoints(cells: number[]): number[] {
-  if (cells.length < 2)
-    return [...cells];
-  const result: number[] = [];
-  for (let i = 0; i < cells.length; i++) {
-    if (i > 0) {
-      const prev = cells[i - 1]!;
-      const curr = cells[i]!;
-      const prevRow = Math.floor(prev / 4);
-      const prevCol = prev % 4;
-      const currRow = Math.floor(curr / 4);
-      const currCol = curr % 4;
-      const manhattan = Math.abs(prevRow - currRow) + Math.abs(prevCol - currCol);
-      if (manhattan > 2) {
-        const midRow = Math.round((prevRow + currRow) / 2);
-        const midCol = Math.round((prevCol + currCol) / 2);
-        result.push(midRow * 4 + midCol);
-      }
-    }
-    result.push(cells[i]!);
-  }
-  return result;
 }
 
 // Write any GitHub-persisted pose the arm doesn't already hold into its EEPROM.
@@ -402,14 +315,6 @@ async function connectArm() {
     // Populate the live readout on connect so the Calibrate panel shows angles
     // before any jog. LIST only fills the saved table, not calibLivePose.
     await arm.send.readPose();
-    // Firmware resets to eased on every boot; re-assert the persisted choice
-    // so a linear baseline survives an arm power cycle / reconnect.
-    try {
-      await arm.send.setEasing(armMotionEased.value);
-    }
-    catch (error: unknown) {
-      armError.value = error instanceof Error ? error.message : String(error);
-    }
   }
 }
 
@@ -542,44 +447,58 @@ async function saveCellPose() {
 }
 
 /**
- * Build the absolute XYZ pose list for one word's cell visit: every visited
- * cell becomes one [x,y,z] triple, the cell's single saved pose plus a small
- * per-visit nudge. Returns null if any cell has no saved pose yet.
+ * Build the absolute XYZ pose list for one word: every visited cell becomes
+ * one [x,y,z] triple at the cell's exact saved pose, then direction-corrected
+ * (see below). Returns null if any cell has no saved pose yet. Words play
+ * back-to-back with no inter-word pause; the firmware parks at rest after
+ * each word.
  *
- * Inter-word pauses are inserted as { kind: "pause" } queue entries; the
- * firmware parks at rest between every pair of words, so a pause entry is
- * only emitted between two words, never before the first or after the last.
+ * Direction correction: when the step into `cell` arrives from a board
+ * neighbor (or from the rest pose on the first cell), the app adds the
+ * user-set degrees for that direction on that plane axis. X gets the
+ * left/right pair (wire index 0), Y gets the top/bottom pair (wire index 2),
+ * Z is left alone. The prior cell's grid position decides the direction; the
+ * first cell's "prior" is the rest pose, compared to cell 8's grid slot (row
+ * 2, col 2) because the physical rest sits center-board.
  */
 function wordToPoseList(cells: number[]): number[] | null {
   const poses: number[] = [];
-  // Each word starts from the rest pose, so travel direction is measured from it.
-  const rest = calibSavedPoses.value[REST_SLOT];
-  let prev: number[] | null = rest && rest.length >= SERVO_COUNT ? rest.slice(0, SERVO_COUNT).map(clampServoDeg) : null;
-  const dirs = [0, 0, 0];
-  for (const cell of cells) {
-    const pose = randomPoseInCellRange(cell);
+  for (let i = 0; i < cells.length; i++) {
+    const cell = cells[i]!;
+    const pose = cellTapPose(cell);
     if (!pose)
       return null;
-    const basePose = pose.slice(0, SERVO_COUNT).map(clampServoDeg);
-    const target = [...basePose];
-    // Only X (0) and Y (2) have lash; Z (1, stylus up/down) is left alone.
-    for (const s of [0, 2]) {
-      const dir = prev ? Math.sign(basePose[s]! - prev[s]!) : 0;
-      if (dir === 0)
-        continue;
-      // Compensate only on a reversal; same-direction moves are already engaged.
-      if (dirs[s] !== 0 && dir !== dirs[s])
-        target[s] = clampServoDeg(basePose[s]! + dir * BACKLASH_DEG);
-      dirs[s] = dir;
-    }
-    prev = [...target];
-    poses.push(...target);
+    const row = Math.floor(cell / 4);
+    const col = cell % 4;
+    // Prior grid position: the previous cell, or rest (center, cell 8's slot)
+    // for the first cell of the word.
+    const prevRow = i > 0 ? Math.floor(cells[i - 1]! / 4) : 2;
+    const prevCol = i > 0 ? cells[i - 1]! % 4 : 2;
+    let x = pose[0]!;
+    let y = pose[2]!;
+    if (col > prevCol)
+      x += dirXFromLeftDeg.value; // stepped right, so the arm came from the left
+    else if (col < prevCol)
+      x += dirXFromRightDeg.value; // came from the right
+    if (row > prevRow)
+      y += dirYFromTopDeg.value; // stepped down, so the arm came from above
+    else if (row < prevRow)
+      y += dirYFromBottomDeg.value; // came from below
+    poses.push(clampServoDeg(x), clampServoDeg(pose[1]!), clampServoDeg(y));
   }
   return poses;
 }
 
 function clampServoDeg(value: number): number {
   return Math.max(0, Math.min(180, Math.round(value)));
+}
+
+function clampDirDeg(value: number): number {
+  return Math.max(DIR_DEG_MIN, Math.min(DIR_DEG_MAX, Math.round(value)));
+}
+
+function randInt(lo: number, hi: number): number {
+  return lo + Math.floor(Math.random() * (hi - lo + 1));
 }
 
 function estimateWordTimeoutMs(item: Extract<ArmQueueItem, { kind: "word" }>): number {
@@ -596,72 +515,12 @@ function estimateWordTimeoutMs(item: Extract<ArmQueueItem, { kind: "word" }>): n
     const pose = [0, 1, 2].map(s => clampServoDeg(item.poses[i * SERVO_COUNT + s] ?? previous[s]!));
     const maxDelta = Math.max(...[0, 1, 2].map(s => Math.abs(pose[s]! - previous[s]!)));
     totalMs += maxDelta * item.stepMs;
-    if (i + 1 < poseCount)
-      totalMs += item.cellMaxMs;
     previous = pose;
   }
   const restDelta = Math.max(...[0, 1, 2].map(s => Math.abs(rest[s]! - previous[s]!)));
-  totalMs += restDelta * item.stepMs + ARM_FIRMWARE_TAP_DWELL_MS;
+  totalMs += restDelta * item.stepMs;
   const predicted = Math.round(totalMs * 1.6) + ARM_DONE_TIMEOUT_MARGIN_MS;
   return Math.max(ARM_DONE_TIMEOUT_MIN_MS, Math.min(ARM_DONE_TIMEOUT_MAX_MS, predicted));
-}
-
-/**
- * Deliberate flub style A: swipe a bogus "word" of unrelated random tiles
- * (2..4 cells short, no repeats). It must not contain the real word and is
- * played as its own move so the game reads it as a mistyped try.
- */
-function randomBogusSwipe(exclude: Set<number>): number[] | null {
-  const len = randInt(2, 4);
-  const cells: number[] = [];
-  const used = new Set<number>(exclude);
-  while (cells.length < len) {
-    const cell = randInt(0, CELL_COUNT - 1);
-    if (used.has(cell))
-      continue;
-    used.add(cell);
-    cells.push(cell);
-  }
-  return cells;
-}
-
-/**
- * Deliberate flub style B: play the real word but, after a random early
- * letter, insert one wrong adjacent tile (a fat-finger), immediately swipe
- * back to unselect it, then resume the real word. Returns the full cell list
- * for the flubbed attempt; pairs in/out of the wrong tile cancel out.
- */
-function withFatFingerBacktrack(cells: number[]): number[] {
-  if (cells.length < 3)
-    return [...cells];
-  // Flub after letter 1..len-2 so the word visibly starts right, goes wrong,
-  // and still completes.
-  const flubAfter = randInt(1, cells.length - 2);
-  const rightCell = cells[flubAfter]!;
-  const prevRow = Math.floor(rightCell / 4);
-  const prevCol = rightCell % 4;
-  // Any adjacent tile that isn't already used in the word works as the wrong
-  // pick; it must be adjacent to the letter just played (a believable slip).
-  const candidates: number[] = [];
-  const used = new Set(cells);
-  for (let dr = -1; dr <= 1; dr++) {
-    for (let dc = -1; dc <= 1; dc++) {
-      if (!dr && !dc)
-        continue;
-      const r = prevRow + dr;
-      const c = prevCol + dc;
-      if (r < 0 || r > 3 || c < 0 || c > 3)
-        continue;
-      const cell = r * 4 + c;
-      if (!used.has(cell))
-        candidates.push(cell);
-    }
-  }
-  const wrong = candidates.length ? candidates[randInt(0, candidates.length - 1)]! : null;
-  if (wrong === null)
-    return [...cells];
-  // ...real prefix, wrong tile in, wrong tile back out, real word resumes.
-  return [...cells.slice(0, flubAfter + 1), wrong, rightCell, ...cells.slice(flubAfter + 1)];
 }
 
 function sendWordsToArm() {
@@ -674,65 +533,31 @@ function sendWordsToArm() {
   armError.value = null;
   stopPlayback();
 
-  // Every suggested word becomes one PLAY item; inter-word PAUSE items sit
-  // between them. Deliberate flubs are extra PLAY items inserted before the
-  // word they belong to, on the cadence rolled below.
+  // Core mode: each suggested word is one PLAY item at the current speed.
+  // Words run back-to-back, no flubs, no via-points, no inter-word pause.
+  // cellMin/cellMax ride the packet for wire compatibility but the firmware
+  // ignores them in core mode.
   const stepMs = speedPercentToStepMs(armSpeedPercent.value);
-  const cellMin = interTileMinMs.value;
-  const cellMax = HUMANIZE ? interTileMaxMs.value : interTileMinMs.value;
-  if (HUMANIZE && !wordsUntilMistake)
-    wordsUntilMistake = randInt(MISTAKE_EVERY_MIN, MISTAKE_EVERY_MAX);
+  const cellMin = 0;
+  const cellMax = 0;
 
   const items: ArmQueueItem[] = [];
-  const plannedWordCount = selectedWords.value.length;
-
   for (let index = 0; index < selectedWords.value.length; index++) {
     const word = selectedWords.value[index]!;
-    const cells = withViaPoints(currentCellIndices(word, selectedWords.value.slice(0, index)));
-
-    // Is THIS the word that gets flubbed? wordsUntilMistake counts REAL
-    // words, not flub items, so a flub doesn't push the counter around.
-    const flubThis = HUMANIZE && wordsUntilMistake <= 1;
-    let playCells = cells;
-    if (flubThis) {
-      const style = randInt(0, 1); // style A (bogus swipe) or B (fat-finger)
-      if (style === 0) {
-        const used = new Set(cells);
-        const bogus = randomBogusSwipe(used);
-        if (bogus) {
-          const poses = wordToPoseList(bogus);
-          if (poses) {
-            items.push({ kind: "word", stepMs, cellMinMs: cellMin, cellMaxMs: cellMax, curveDeg: CURVE_DEG, poses });
-            // The bogus swipe is its own attempt, then the pause a person
-            // takes after a mistyped try before starting the real word.
-            items.push({ kind: "pause", waitMs: HUMANIZE ? randInt(interWordMinMs.value, interWordMaxMs.value) : interWordMinMs.value });
-          }
-        }
-      }
-      else {
-        playCells = withFatFingerBacktrack(cells);
-      }
-      wordsUntilMistake = randInt(MISTAKE_EVERY_MIN, MISTAKE_EVERY_MAX);
-    }
-    else if (HUMANIZE) {
-      wordsUntilMistake--;
-    }
-
-    const poses = wordToPoseList(playCells);
+    const cells = currentCellIndices(word, selectedWords.value.slice(0, index));
+    const poses = wordToPoseList(cells);
     if (!poses) {
       armError.value = "Uncalibrated cells in this word — save a pose for each cell first";
       stopPlayback();
       return;
     }
-    items.push({ kind: "word", stepMs, cellMinMs: cellMin, cellMaxMs: cellMax, curveDeg: CURVE_DEG, poses });
-    if (index < plannedWordCount - 1)
-      items.push({ kind: "pause", waitMs: HUMANIZE ? randInt(interWordMinMs.value, interWordMaxMs.value) : interWordMinMs.value });
+    items.push({ kind: "word", stepMs, cellMinMs: cellMin, cellMaxMs: cellMax, poses });
   }
 
   armSendQueue.push(...items);
   armSending = true;
   playbackActive = true;
-  statusLine.value = `Sending ${plannedWordCount} word${plannedWordCount === 1 ? "" : "s"} to the arm…`;
+  statusLine.value = `Sending ${items.length} word${items.length === 1 ? "" : "s"} to the arm…`;
   void armSendNext();
 }
 
@@ -800,11 +625,10 @@ type PersistedSettings = {
   suggestion: SuggestionMode;
   camera: boolean;
   armSpeedPercent?: number;
-  armMotionEased?: boolean;
-  interWordMinMs?: number;
-  interWordMaxMs?: number;
-  interTileMinMs?: number;
-  interTileMaxMs?: number;
+  dirXFromLeftDeg?: number;
+  dirXFromRightDeg?: number;
+  dirYFromTopDeg?: number;
+  dirYFromBottomDeg?: number;
   // Legacy (v0.5.x): the raw ms/deg slider value. Migrated to a percent on
   // read, then dropped on the next persist.
   armMoveStepMs?: number;
@@ -830,15 +654,10 @@ function readSettingsCookie(): PersistedSettings | null {
       armSpeedPercent: Number.isFinite(Number(parsed.armSpeedPercent))
         ? Math.min(100, Math.max(0, Math.round(Number(parsed.armSpeedPercent))))
         : undefined,
-      armMotionEased: parsed.armMotionEased === false ? false : undefined,
-      interWordMinMs: Number.isFinite(Number(parsed.interWordMinMs)) ? Math.max(ARM_WORD_DELAY_STEP_MS, Math.round(Number(parsed.interWordMinMs))) : undefined,
-      interWordMaxMs: Number.isFinite(Number(parsed.interWordMaxMs)) ? Math.max(ARM_WORD_DELAY_STEP_MS, Math.round(Number(parsed.interWordMaxMs))) : undefined,
-      interTileMinMs: Number.isFinite(Number(parsed.interTileMinMs))
-        ? Math.min(CELL_PAUSE_FIRMWARE_MAX, Math.max(CELL_PAUSE_FIRMWARE_MIN, Math.round(Number(parsed.interTileMinMs))))
-        : undefined,
-      interTileMaxMs: Number.isFinite(Number(parsed.interTileMaxMs))
-        ? Math.min(CELL_PAUSE_FIRMWARE_MAX, Math.max(CELL_PAUSE_FIRMWARE_MIN, Math.round(Number(parsed.interTileMaxMs))))
-        : undefined,
+      dirXFromLeftDeg: Number.isFinite(Number(parsed.dirXFromLeftDeg)) ? clampDirDeg(Number(parsed.dirXFromLeftDeg)) : undefined,
+      dirXFromRightDeg: Number.isFinite(Number(parsed.dirXFromRightDeg)) ? clampDirDeg(Number(parsed.dirXFromRightDeg)) : undefined,
+      dirYFromTopDeg: Number.isFinite(Number(parsed.dirYFromTopDeg)) ? clampDirDeg(Number(parsed.dirYFromTopDeg)) : undefined,
+      dirYFromBottomDeg: Number.isFinite(Number(parsed.dirYFromBottomDeg)) ? clampDirDeg(Number(parsed.dirYFromBottomDeg)) : undefined,
       armMoveStepMs: Number.isFinite(Number(parsed.armMoveStepMs)) ? Math.round(Number(parsed.armMoveStepMs)) : undefined,
     };
   }
@@ -852,11 +671,10 @@ function persistSettings() {
     suggestion: suggestionMode.value,
     camera: cameraWanted.value,
     armSpeedPercent: armSpeedPercent.value,
-    armMotionEased: armMotionEased.value,
-    interWordMinMs: interWordMinMs.value,
-    interWordMaxMs: interWordMaxMs.value,
-    interTileMinMs: interTileMinMs.value,
-    interTileMaxMs: interTileMaxMs.value,
+    dirXFromLeftDeg: dirXFromLeftDeg.value,
+    dirXFromRightDeg: dirXFromRightDeg.value,
+    dirYFromTopDeg: dirYFromTopDeg.value,
+    dirYFromBottomDeg: dirYFromBottomDeg.value,
   } satisfies Record<string, number | string | boolean>));
   document.cookie = `${SETTINGS_COOKIE}=${value}; ${COOKIE_MAX_AGE}`;
 }
@@ -871,45 +689,22 @@ function applyArmSpeedPercent(value: number) {
   persistSettings();
 }
 
-// Motion easing toggle. Persists immediately; pushes to the firmware live
-// when connected so the very next move uses the new curve (or linear).
-async function applyArmMotionEased(eased: boolean) {
-  armMotionEased.value = eased;
-  persistSettings();
-  if (!arm.connected)
-    return;
-  try {
-    await arm.send.setEasing(eased);
-  }
-  catch (error: unknown) {
-    armError.value = error instanceof Error ? error.message : String(error);
-  }
-}
-
-// Humanizing timing bands. Each clamps min <= max so a stale slider pair
-// can't send an inverted band to the firmware.
-function applyInterWordMin(value: number) {
-  interWordMinMs.value = Math.max(ARM_WORD_DELAY_STEP_MS, Math.round(value));
-  if (interWordMaxMs.value < interWordMinMs.value)
-    interWordMaxMs.value = interWordMinMs.value;
+// Approach-direction degrees. Each clamps into [DIR_DEG_MIN, DIR_DEG_MAX]
+// and persists; the next word queue picks the change up immediately.
+function applyDirXFromLeft(value: number) {
+  dirXFromLeftDeg.value = clampDirDeg(value);
   persistSettings();
 }
-function applyInterWordMax(value: number) {
-  interWordMaxMs.value = Math.max(ARM_WORD_DELAY_STEP_MS, Math.round(value));
-  if (interWordMinMs.value > interWordMaxMs.value)
-    interWordMinMs.value = interWordMaxMs.value;
+function applyDirXFromRight(value: number) {
+  dirXFromRightDeg.value = clampDirDeg(value);
   persistSettings();
 }
-function applyInterTileMin(value: number) {
-  interTileMinMs.value = Math.min(CELL_PAUSE_FIRMWARE_MAX, Math.max(CELL_PAUSE_FIRMWARE_MIN, Math.round(value)));
-  if (interTileMaxMs.value < interTileMinMs.value)
-    interTileMaxMs.value = interTileMinMs.value;
+function applyDirYFromTop(value: number) {
+  dirYFromTopDeg.value = clampDirDeg(value);
   persistSettings();
 }
-function applyInterTileMax(value: number) {
-  interTileMaxMs.value = Math.min(CELL_PAUSE_FIRMWARE_MAX, Math.max(CELL_PAUSE_FIRMWARE_MIN, Math.round(value)));
-  if (interTileMinMs.value > interTileMaxMs.value)
-    interTileMinMs.value = interTileMaxMs.value;
+function applyDirYFromBottom(value: number) {
+  dirYFromBottomDeg.value = clampDirDeg(value);
   persistSettings();
 }
 
@@ -1377,13 +1172,10 @@ onMounted(async () => {
   else {
     armSpeedPercent.value = ARM_SPEED_DEFAULT_PERCENT;
   }
-  interWordMinMs.value = saved?.interWordMinMs ?? INTER_WORD_DEFAULT_MIN;
-  interWordMaxMs.value = saved?.interWordMaxMs ?? INTER_WORD_DEFAULT_MAX;
-  interTileMinMs.value = saved?.interTileMinMs ?? INTER_TILE_DEFAULT_MIN;
-  interTileMaxMs.value = saved?.interTileMaxMs ?? INTER_TILE_DEFAULT_MAX;
-  // Easing defaults ON (human motion); only an explicit false in the cookie
-  // switches to linear baseline.
-  armMotionEased.value = saved?.armMotionEased !== false;
+  dirXFromLeftDeg.value = saved?.dirXFromLeftDeg ?? DIR_X_FROM_LEFT_DEG;
+  dirXFromRightDeg.value = saved?.dirXFromRightDeg ?? DIR_X_FROM_RIGHT_DEG;
+  dirYFromTopDeg.value = saved?.dirYFromTopDeg ?? DIR_Y_FROM_TOP_DEG;
+  dirYFromBottomDeg.value = saved?.dirYFromBottomDeg ?? DIR_Y_FROM_BOTTOM_DEG;
   if (!cameraWanted.value) {
     statusLine.value = "Tap the camera button to start the camera";
   }
@@ -1576,89 +1368,63 @@ const calibrateLabel = computed(() =>
             </div>
             <div class="divider my-2" />
             <p class="text-sm font-semibold">
-              Motion easing
+              Approach degrees
             </p>
             <p class="mt-0.5 text-xs text-base-content/70">
-              Eased accelerates in/out of each move (human, default). Linear is the
-              baseline debug: constant-velocity straight ticks, for telling a curve
-              bug from hardware jitter.
-            </p>
-            <div class="mt-1 grid grid-cols-2 gap-1">
-              <button
-                type="button"
-                class="btn btn-sm"
-                :class="armMotionEased ? 'btn-primary' : 'btn-ghost'"
-                :aria-pressed="armMotionEased"
-                @click="applyArmMotionEased(true)"
-              >
-                Eased
-              </button>
-              <button
-                type="button"
-                class="btn btn-sm"
-                :class="!armMotionEased ? 'btn-primary' : 'btn-ghost'"
-                :aria-pressed="!armMotionEased"
-                @click="applyArmMotionEased(false)"
-              >
-                Linear
-              </button>
-            </div>
-            <div class="divider my-2" />
-            <p class="text-sm font-semibold">
-              Human timing
-            </p>
-            <p class="mt-0.5 text-xs text-base-content/70">
-              Random delay between successive words, and between letter tiles inside a word.
-              Each pause is a fresh uniform random inside its [min, max] band.
+              Extra push on X (from the left/right) and Y (from the top/bottom)
+              when a step arrives from that direction, so the arm clears the dead
+              space the exact tap point would leave short.
             </p>
             <div class="mt-1 space-y-1">
               <div class="flex items-center gap-2">
-                <span class="w-24 shrink-0 text-xs">Word gap (ms)</span>
+                <span class="w-16 shrink-0 text-xs">X from</span>
                 <input
                   type="number"
-                  class="input input-xs w-16"
-                  :min="ARM_WORD_DELAY_STEP_MS"
-                  max="10000"
-                  step="50"
-                  :value="interWordMinMs"
-                  aria-label="Word gap min"
-                  @change="applyInterWordMin(Number(($event.target as HTMLInputElement).value))"
+                  class="input input-xs w-14"
+                  :min="DIR_DEG_MIN"
+                  :max="DIR_DEG_MAX"
+                  step="1"
+                  :value="dirXFromLeftDeg"
+                  aria-label="X degrees approaching from the left"
+                  @change="applyDirXFromLeft(Number(($event.target as HTMLInputElement).value))"
                 >
-                <span class="text-xs text-base-content/60">to</span>
+                <span class="text-xs text-base-content/60">left</span>
                 <input
                   type="number"
-                  class="input input-xs w-16"
-                  :min="ARM_WORD_DELAY_STEP_MS"
-                  max="10000"
-                  step="50"
-                  :value="interWordMaxMs"
-                  aria-label="Word gap max"
-                  @change="applyInterWordMax(Number(($event.target as HTMLInputElement).value))"
+                  class="input input-xs w-14"
+                  :min="DIR_DEG_MIN"
+                  :max="DIR_DEG_MAX"
+                  step="1"
+                  :value="dirXFromRightDeg"
+                  aria-label="X degrees approaching from the right"
+                  @change="applyDirXFromRight(Number(($event.target as HTMLInputElement).value))"
                 >
+                <span class="text-xs text-base-content/60">right</span>
               </div>
               <div class="flex items-center gap-2">
-                <span class="w-24 shrink-0 text-xs">Tile gap (ms)</span>
+                <span class="w-16 shrink-0 text-xs">Y from</span>
                 <input
                   type="number"
-                  class="input input-xs w-16"
-                  :min="CELL_PAUSE_FIRMWARE_MIN"
-                  :max="CELL_PAUSE_FIRMWARE_MAX"
-                  step="10"
-                  :value="interTileMinMs"
-                  aria-label="Tile gap min"
-                  @change="applyInterTileMin(Number(($event.target as HTMLInputElement).value))"
+                  class="input input-xs w-14"
+                  :min="DIR_DEG_MIN"
+                  :max="DIR_DEG_MAX"
+                  step="1"
+                  :value="dirYFromTopDeg"
+                  aria-label="Y degrees approaching from the top"
+                  @change="applyDirYFromTop(Number(($event.target as HTMLInputElement).value))"
                 >
-                <span class="text-xs text-base-content/60">to</span>
+                <span class="text-xs text-base-content/60">top</span>
                 <input
                   type="number"
-                  class="input input-xs w-16"
-                  :min="CELL_PAUSE_FIRMWARE_MIN"
-                  :max="CELL_PAUSE_FIRMWARE_MAX"
-                  step="10"
-                  :value="interTileMaxMs"
-                  aria-label="Tile gap max"
-                  @change="applyInterTileMax(Number(($event.target as HTMLInputElement).value))"
+                  class="input input-xs w-14"
+                  :min="DIR_DEG_MIN"
+                  :max="DIR_DEG_MAX"
+                  step="1"
+                  :value="dirYFromBottomDeg"
+                  aria-label="Y degrees approaching from the bottom"
+                  @change="applyDirYFromBottom(Number(($event.target as HTMLInputElement).value))"
                 >
+                <span class="text-xs text-base-content/60">bottom</span>
               </div>
             </div>
             <div class="divider my-2" />
