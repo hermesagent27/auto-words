@@ -251,8 +251,23 @@ void writeServo(uint8_t idx, uint8_t deg) {
   servos[idx].write(deg);
 }
 
-// Move every axis linearly from currentPose to pose[] over maxDelta ticks.
-// Integer math only; the dominant axis advances exactly 1 deg/tick, the
+// Per-tick progress of a move, 0..255 fixed point, on a cosine S-curve:
+// slow out of the stop, fast mid-stroke, slow into the next stop. This is the
+// letter-to-letter / jog-step anti-jerk ease. Monotone by construction:
+// endpoints are pinned exactly (t=0 -> 0, t=maxDelta -> 255) and the body is
+// sin^2 over [0, pi], which never decreases on a fixed t. No piecewise branch,
+// so there is no midpoint fold like the old cubic had (the ~20deg jerk bug).
+uint8_t easeRamp255(uint16_t t, uint16_t maxDelta) {
+  if (t == 0) return 0;
+  if (t >= maxDelta) return 255;
+  float x = (float)t / (float)maxDelta;            // 0..1
+  float s = sinf((float)M_PI * 0.5f * x);          // 0..1, first quarter wave
+  return (uint8_t)roundf(s * s * 255.0f);          // sin^2 == 0.5-0.5cos(pi x)
+}
+
+// Move every axis from currentPose to pose[] over maxDelta ticks, eased on a
+// cosine S-curve so no move slams at either end. Integer per-axis stepping off
+// a fixed-point ramp; the dominant axis still spans 1 deg/tick of travel, the
 // others are proportionally spread so they land on the final tick together.
 void moveToAbsolute(const uint8_t* pose) {
   uint8_t start[SERVO_COUNT];
@@ -265,9 +280,10 @@ void moveToAbsolute(const uint8_t* pose) {
   if (!maxDelta) return;
 
   for (uint8_t t = 1; t <= maxDelta; t++) {
+    uint8_t eased = easeRamp255(t, maxDelta);
     for (uint8_t i = 0; i < SERVO_COUNT; i++) {
       int16_t delta = (int16_t)pose[i] - (int16_t)start[i];
-      int16_t stepped = (int16_t)(((int32_t)delta * t) / maxDelta);
+      int16_t stepped = (int16_t)(((int32_t)delta * eased) / 255);
       int16_t next = (int16_t)start[i] + stepped;
       if (delta > 0 && next > (int16_t)pose[i]) next = (int16_t)pose[i];
       if (delta < 0 && next < (int16_t)pose[i]) next = (int16_t)pose[i];
@@ -287,7 +303,7 @@ uint16_t clampMoveStepMs(uint16_t stepMs) {
   return stepMs;
 }
 
-// Jog one axis to an absolute angle via the same coordinated steady move
+// Jog one axis to an absolute angle via the same eased coordinated move
 // word play uses, then report the landed pose so the app readout tracks it.
 void jogServoTo(uint8_t idx, uint8_t deg) {
   if (deg < servoMin[idx]) deg = servoMin[idx];
