@@ -22,6 +22,7 @@
  *                              the 3 rest angles for the rest slot (16)
  *   [0x07]             LIST   request all 16 saved poses plus the rest spot (slot 16),
  *                             then per-axis limits and current rest-lock state
+ *   [0x08][x][z][y]    MOVE   move to these angles and stay there
  *   [0x09][servo][deg] SET_MIN set the hard lower limit (deg) for one servo
  *   [0x0A][servo][deg] SET_MAX set the hard upper limit (deg) for one servo
  *   Servo index order: 0=X, 1=Z, 2=Y (the gantry axes; the miniArm joints are gone).
@@ -50,6 +51,7 @@ export const PACKET = {
   GOTO: 0x05,
   SAVE: 0x06,
   LIST: 0x07,
+  MOVE: 0x08,
   SET_MIN: 0x09,
   SET_MAX: 0x0A,
 } as const;
@@ -276,6 +278,8 @@ export function createArmBle(callbacks: ArmBleCallbacks = {}) {
     jog: (servo: number, delta: number, quiet = false) => write([PACKET.JOG, servo, delta & 0xFF], quiet),
     readPose: (quiet = false) => write([PACKET.POSE], quiet),
     goToPose: (cell: number) => write([PACKET.GOTO, cell]),
+    moveTo: (pose: number[]) =>
+      write([PACKET.MOVE, ...pose.slice(0, SERVO_COUNT).map(deg => Math.max(0, Math.min(180, Math.round(deg))))]),
     // Every slot saves 3 angles: the cell's single tap pose, or the rest pose.
     savePose: (cell: number, pose: number[]) =>
       write([PACKET.SAVE, cell, ...pose.slice(0, SERVO_COUNT)]),
