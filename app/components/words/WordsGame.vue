@@ -65,21 +65,21 @@ function stepMsToSpeedPercent(stepMs: number): number {
 }
 const armSpeedPercent = ref(ARM_SPEED_DEFAULT_PERCENT);
 
-// Approach-direction degrees (app-side, servo degrees). When a word step
-// arrives at a cell from one board direction, the app adds this many degrees
-// on that plane axis to the cell's exact saved pose so the arm pushes through
-// the dead space it would otherwise leave short. X carries the left/right
-// pairs, Y the top/bottom pairs; Z (stylus up/down) is never touched.
-const DIR_DEG_MIN = -20;
-const DIR_DEG_MAX = 20;
-// Each tile keeps its own four values, saved in localStorage on this device.
-type ApproachDeg = { left: number; right: number; top: number; bottom: number };
+// Approach degrees: exact servo angles per cell, used instead of the saved
+// pose's X (arriving from left/right) or Y (from top/bottom). null = use the
+// saved pose. Persisted to GitHub via /api/arm/approach.
 const APPROACH_SIDES = ["left", "right", "top", "bottom"] as const;
-const APPROACH_KEY = "words-approach-v1";
+type ApproachSide = typeof APPROACH_SIDES[number];
+type ApproachDeg = Record<ApproachSide, number | null>;
+const APPROACH_KEY = "words-approach-abs-v1"; // old on-device copy, migrated once
+// Editing stays off until GitHub has been read, so blanks can't overwrite it.
+const approachLoaded = ref(false);
+let approachSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let approachSaving = false;
+let approachDirty = false;
 const approachDeg = ref<ApproachDeg[]>(
-  Array.from({ length: CELL_COUNT }, () => ({ left: 0, right: 0, top: 0, bottom: 0 })),
+  Array.from({ length: CELL_COUNT }, () => ({ left: null, right: null, top: null, bottom: null })),
 );
-const approachTile = ref(0);
 
 const armStatus = ref<string>("unsupported");
 const armError = ref<string | null>(null);
@@ -126,6 +126,8 @@ function cellTapPose(cell: number): number[] | null {
   return pose.slice(0, SERVO_COUNT);
 }
 let capturePosePending = false;
+// Where the arm last went, so Go to knows its approach direction. null = rest.
+let lastGoToCell: number | null = null;
 let posesLoaded = false;
 // GitHub is the source of truth for poses; the arm is pushed to match on connect.
 const persistedPoses: Record<number, number[]> = {};
@@ -169,6 +171,7 @@ const arm = createArmBle({
   onRestLock: (locked) => {
     armRestLocked.value = locked;
     if (locked) {
+      lastGoToCell = null;
       stopJogHold();
       armError.value = "Rest lock is ON (red button on the arm). Press it again to re-enable commands.";
     }
@@ -322,6 +325,7 @@ async function armRest() {
   armError.value = null;
   try {
     await arm.send.rest();
+    lastGoToCell = null;
   }
   catch (error: unknown) {
     armError.value = error instanceof Error ? error.message : String(error);
@@ -415,8 +419,20 @@ function endJogHold() {
 
 async function testGoToCell() {
   armError.value = null;
+  const cell = calibrateCell.value;
   try {
-    await arm.send.goToPose(calibrateCell.value);
+    if (cell === REST_SLOT) {
+      await arm.send.goToPose(cell);
+      lastGoToCell = null;
+      return;
+    }
+    const pose = approachPose(cell, lastGoToCell);
+    if (!pose) {
+      armError.value = "No saved pose for this cell yet";
+      return;
+    }
+    await arm.send.moveTo(pose);
+    lastGoToCell = cell;
   }
   catch (error: unknown) {
     armError.value = error instanceof Error ? error.message : String(error);
@@ -447,54 +463,51 @@ async function saveCellPose() {
 }
 
 /**
- * Build the absolute XYZ pose list for one word: every visited cell becomes
- * one [x,y,z] triple at the cell's exact saved pose, then direction-corrected
- * (see below). Returns null if any cell has no saved pose yet. Words play
- * back-to-back with no inter-word pause; the firmware parks at rest after
- * each word.
- *
- * Direction correction: when the step into `cell` arrives from a board
- * neighbor (or from the rest pose on the first cell), the app adds the
- * degrees set on `cell` for that direction on that plane axis. X gets the
- * left/right pair (wire index 0), Y gets the top/bottom pair (wire index 2),
- * Z is left alone. The prior cell's grid position decides the direction; the
- * first cell's "prior" is the rest pose, compared to cell 8's grid slot (row
- * 2, col 2) because the physical rest sits center-board.
+ * The one place a cell becomes servo angles, shared by words and Go to.
+ * X uses the cell's left/right approach value and Y its top/bottom value,
+ * based on where the arm is coming from. Blank values, and axes that don't
+ * change, use the saved pose. Z always comes from the pose. `from` is null
+ * when the arm is at rest, which counts as row 2, col 2 (center board).
+ */
+function approachPose(cell: number, from: number | null): number[] | null {
+  const pose = cellTapPose(cell);
+  if (!pose)
+    return null;
+  const row = Math.floor(cell / 4);
+  const col = cell % 4;
+  const prevRow = from === null ? 2 : Math.floor(from / 4);
+  const prevCol = from === null ? 2 : from % 4;
+  const approach = approachDeg.value[cell]!;
+  let x = pose[0]!;
+  let y = pose[2]!;
+  if (col > prevCol)
+    x = approach.left ?? x; // stepped right, so the arm came from the left
+  else if (col < prevCol)
+    x = approach.right ?? x;
+  if (row > prevRow)
+    y = approach.top ?? y; // stepped down, so the arm came from above
+  else if (row < prevRow)
+    y = approach.bottom ?? y;
+  return [clampServoDeg(x), clampServoDeg(pose[1]!), clampServoDeg(y)];
+}
+
+/**
+ * Build the XYZ pose list for one word. Returns null if any cell has no saved
+ * pose yet. The firmware parks at rest after each word.
  */
 function wordToPoseList(cells: number[]): number[] | null {
   const poses: number[] = [];
   for (let i = 0; i < cells.length; i++) {
-    const cell = cells[i]!;
-    const pose = cellTapPose(cell);
+    const pose = approachPose(cells[i]!, i > 0 ? cells[i - 1]! : null);
     if (!pose)
       return null;
-    const row = Math.floor(cell / 4);
-    const col = cell % 4;
-    // Prior grid position: the previous cell, or rest (center, cell 8's slot)
-    // for the first cell of the word.
-    const prevRow = i > 0 ? Math.floor(cells[i - 1]! / 4) : 2;
-    const prevCol = i > 0 ? cells[i - 1]! % 4 : 2;
-    let x = pose[0]!;
-    let y = pose[2]!;
-    if (col > prevCol)
-      x += approachDeg.value[cell]!.left; // stepped right, so the arm came from the left
-    else if (col < prevCol)
-      x += approachDeg.value[cell]!.right; // came from the right
-    if (row > prevRow)
-      y += approachDeg.value[cell]!.top; // stepped down, so the arm came from above
-    else if (row < prevRow)
-      y += approachDeg.value[cell]!.bottom; // came from below
-    poses.push(clampServoDeg(x), clampServoDeg(pose[1]!), clampServoDeg(y));
+    poses.push(...pose);
   }
   return poses;
 }
 
 function clampServoDeg(value: number): number {
   return Math.max(0, Math.min(180, Math.round(value)));
-}
-
-function clampDirDeg(value: number): number {
-  return Math.max(DIR_DEG_MIN, Math.min(DIR_DEG_MAX, Math.round(value)));
 }
 
 function randInt(lo: number, hi: number): number {
@@ -557,6 +570,7 @@ function sendWordsToArm() {
   armSendQueue.push(...items);
   armSending = true;
   playbackActive = true;
+  lastGoToCell = null; // words end parked at rest
   statusLine.value = `Sending ${items.length} word${items.length === 1 ? "" : "s"} to the arm…`;
   void armSendNext();
 }
@@ -625,10 +639,6 @@ type PersistedSettings = {
   suggestion: SuggestionMode;
   camera: boolean;
   armSpeedPercent?: number;
-  dirXFromLeftDeg?: number;
-  dirXFromRightDeg?: number;
-  dirYFromTopDeg?: number;
-  dirYFromBottomDeg?: number;
   // Legacy (v0.5.x): the raw ms/deg slider value. Migrated to a percent on
   // read, then dropped on the next persist.
   armMoveStepMs?: number;
@@ -654,10 +664,6 @@ function readSettingsCookie(): PersistedSettings | null {
       armSpeedPercent: Number.isFinite(Number(parsed.armSpeedPercent))
         ? Math.min(100, Math.max(0, Math.round(Number(parsed.armSpeedPercent))))
         : undefined,
-      dirXFromLeftDeg: Number.isFinite(Number(parsed.dirXFromLeftDeg)) ? clampDirDeg(Number(parsed.dirXFromLeftDeg)) : undefined,
-      dirXFromRightDeg: Number.isFinite(Number(parsed.dirXFromRightDeg)) ? clampDirDeg(Number(parsed.dirXFromRightDeg)) : undefined,
-      dirYFromTopDeg: Number.isFinite(Number(parsed.dirYFromTopDeg)) ? clampDirDeg(Number(parsed.dirYFromTopDeg)) : undefined,
-      dirYFromBottomDeg: Number.isFinite(Number(parsed.dirYFromBottomDeg)) ? clampDirDeg(Number(parsed.dirYFromBottomDeg)) : undefined,
       armMoveStepMs: Number.isFinite(Number(parsed.armMoveStepMs)) ? Math.round(Number(parsed.armMoveStepMs)) : undefined,
     };
   }
@@ -685,51 +691,77 @@ function applyArmSpeedPercent(value: number) {
   persistSettings();
 }
 
-// Approach-direction degrees for one tile. Clamps into
-// [DIR_DEG_MIN, DIR_DEG_MAX]; the next word queue picks the change up.
-function applyApproachDeg(side: keyof ApproachDeg, value: number) {
-  approachDeg.value[approachTile.value]![side] = clampDirDeg(value);
-  persistApproachDeg();
+// Set one approach angle for the selected cell. null clears it.
+function applyApproachDeg(side: ApproachSide, value: number | null) {
+  const tile = approachDeg.value[calibrateCell.value];
+  if (!tile || !approachLoaded.value)
+    return;
+  tile[side] = value === null || !Number.isFinite(value) ? null : clampServoDeg(value);
+  scheduleApproachSave();
 }
 
-function persistApproachDeg() {
-  try {
-    localStorage.setItem(APPROACH_KEY, JSON.stringify(approachDeg.value));
-  }
-  catch {
-    armError.value = "Couldn't save approach degrees on this device";
-  }
+function scheduleApproachSave() {
+  approachDirty = true;
+  if (approachSaveTimer !== null)
+    clearTimeout(approachSaveTimer);
+  approachSaveTimer = setTimeout(() => {
+    approachSaveTimer = null;
+    void saveApproachDeg();
+  }, 1500);
 }
 
-// Loads the per-tile values. On first run, every tile starts from the old
-// global values so play behaves the same until a tile is edited.
-function loadApproachDeg(saved: PersistedSettings | null) {
-  let stored: Partial<ApproachDeg>[] | null = null;
+async function saveApproachDeg() {
+  // The in-flight save loops again if more edits land meanwhile.
+  if (approachSaving)
+    return;
+  approachSaving = true;
   try {
-    const parsed = JSON.parse(localStorage.getItem(APPROACH_KEY) ?? "null");
-    if (Array.isArray(parsed))
-      stored = parsed;
-  }
-  catch {
-    // Unreadable storage: fall back to the old global values.
-  }
-  const fallback: ApproachDeg = {
-    left: saved?.dirXFromLeftDeg ?? 0,
-    right: saved?.dirXFromRightDeg ?? 0,
-    top: saved?.dirYFromTopDeg ?? 0,
-    bottom: saved?.dirYFromBottomDeg ?? 0,
-  };
-  approachDeg.value = approachDeg.value.map((_, cell) => {
-    const tile = { ...fallback };
-    for (const side of APPROACH_SIDES) {
-      const value = stored?.[cell]?.[side];
-      if (Number.isFinite(value))
-        tile[side] = clampDirDeg(value!);
+    while (approachDirty) {
+      approachDirty = false;
+      const approach = Object.fromEntries(approachDeg.value.map((tile, cell) => [
+        cell,
+        Object.fromEntries(Object.entries(tile).filter(([, deg]) => deg !== null)),
+      ]));
+      const res = await $fetch<{ saved: boolean; message?: string }>("/api/arm/approach", { method: "POST", body: { approach } });
+      if (!res.saved)
+        throw new Error(res.message ?? "Approach degrees were not saved");
+      localStorage.removeItem(APPROACH_KEY);
     }
-    return tile;
-  });
-  if (!stored)
-    persistApproachDeg();
+  }
+  catch (error: unknown) {
+    approachDirty = true; // retried on the next edit
+    armError.value = error instanceof Error ? error.message : String(error);
+  }
+  finally {
+    approachSaving = false;
+  }
+}
+
+// Copy the arm's live X (left/right) or Y (top/bottom) angle into one field.
+function useLiveApproachDeg(side: ApproachSide) {
+  const live = calibLivePose.value?.[side === "left" || side === "right" ? 0 : 2];
+  if (live !== undefined)
+    applyApproachDeg(side, live);
+}
+
+async function loadApproachDeg() {
+  try {
+    const res = await $fetch<{ approach: Record<string, Partial<ApproachDeg>>; persisted: string }>("/api/arm/approach");
+    if (res.persisted !== "github")
+      throw new Error("GitHub unavailable");
+    let source = res.approach;
+    // Nothing on GitHub yet: carry over values saved on this device.
+    const migrate = !Object.keys(source).length && localStorage.getItem(APPROACH_KEY) !== null;
+    if (migrate)
+      source = JSON.parse(localStorage.getItem(APPROACH_KEY)!);
+    approachDeg.value = approachDeg.value.map((tile, cell) => ({ ...tile, ...source[cell] }));
+    approachLoaded.value = true;
+    if (migrate)
+      scheduleApproachSave();
+  }
+  catch {
+    armError.value = "Couldn't load approach degrees from GitHub. Reload to retry.";
+  }
 }
 
 const removingWord = ref(false);
@@ -1196,7 +1228,7 @@ onMounted(async () => {
   else {
     armSpeedPercent.value = ARM_SPEED_DEFAULT_PERCENT;
   }
-  loadApproachDeg(saved);
+  void loadApproachDeg();
   if (!cameraWanted.value) {
     statusLine.value = "Tap the camera button to start the camera";
   }
@@ -1341,7 +1373,7 @@ const calibrateLabel = computed(() =>
           />
           <div
             v-if="settingsOpen"
-            class="absolute right-0 top-full z-50 mt-1 max-h-[75dvh] w-64 overflow-y-auto rounded-lg border-2 border-base-300 bg-base-200 p-2 shadow-lg"
+            class="absolute right-0 top-full z-50 mt-1 w-64 rounded-lg border-2 border-base-300 bg-base-200 p-2 shadow-lg"
           >
             <p class="text-sm font-semibold">
               Suggest
@@ -1386,46 +1418,6 @@ const calibrateLabel = computed(() =>
                 @input="applyArmSpeedPercent(Number(($event.target as HTMLInputElement).value))"
               >
               <span class="w-12 shrink-0 text-right font-mono text-xs">{{ armSpeedPercent }}%</span>
-            </div>
-            <div class="divider my-2" />
-            <p class="text-sm font-semibold">
-              Approach degrees
-            </p>
-            <p class="mt-0.5 text-xs text-base-content/70">
-              Pick a tile, then set the extra push used when the arm arrives at it
-              from each side.
-            </p>
-            <div class="mt-1 grid grid-cols-4 gap-1">
-              <button
-                v-for="i in cellCount"
-                :key="i"
-                type="button"
-                class="btn btn-xs"
-                :class="approachTile === i - 1 ? 'btn-primary' : 'btn-ghost'"
-                :aria-pressed="approachTile === i - 1"
-                @click="approachTile = i - 1"
-              >
-                {{ i }}
-              </button>
-            </div>
-            <div class="mt-1 grid grid-cols-2 gap-1">
-              <label
-                v-for="side in APPROACH_SIDES"
-                :key="side"
-                class="flex items-center justify-between gap-1 text-xs"
-              >
-                From {{ side }}
-                <input
-                  :key="`${approachTile}-${side}`"
-                  type="number"
-                  class="input input-xs w-14"
-                  :min="DIR_DEG_MIN"
-                  :max="DIR_DEG_MAX"
-                  step="1"
-                  :value="approachDeg[approachTile]![side]"
-                  @change="applyApproachDeg(side, Number(($event.target as HTMLInputElement).value))"
-                >
-              </label>
             </div>
             <div class="divider my-2" />
             <p class="text-sm font-semibold">
@@ -1692,7 +1684,7 @@ const calibrateLabel = computed(() =>
               </button>
               <button
                 class="btn btn-sm"
-                :disabled="!armConnected || armRestLocked"
+                :disabled="!armConnected || armRestLocked || armSending"
                 @click="testGoToCell"
               >
                 Go to {{ calibrateLabel }}
@@ -1708,6 +1700,40 @@ const calibrateLabel = computed(() =>
             <p v-if="armRestLocked" class="text-xs text-warning">
               Rest-locked by the red button on the arm. Jog, Go to cell, Save, and Rest are disabled until you press it again.
             </p>
+            <div v-if="calibrateCell !== cellCount" class="space-y-1">
+              <p class="text-xs text-base-content/70">
+                Approach degrees for cell {{ calibrateCell + 1 }} (X for left/right, Y for top/bottom).
+                Blank uses the saved pose.
+              </p>
+              <div
+                v-for="side in APPROACH_SIDES"
+                :key="side"
+                class="flex items-center gap-2 text-xs"
+              >
+                <span class="w-20 shrink-0">From {{ side }}</span>
+                <input
+                  :key="`${calibrateCell}-${side}`"
+                  type="number"
+                  class="input input-xs w-16"
+                  min="0"
+                  max="180"
+                  step="1"
+                  :disabled="!approachLoaded"
+                  :value="approachDeg[calibrateCell]?.[side] ?? ''"
+                  :placeholder="String(calibSelectedCellPoses?.[side === 'left' || side === 'right' ? 0 : 2] ?? '—')"
+                  :aria-label="`Degrees approaching from the ${side}`"
+                  @change="applyApproachDeg(side, ($event.target as HTMLInputElement).value === '' ? null : Number(($event.target as HTMLInputElement).value))"
+                >
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  :disabled="!approachLoaded || !armConnected || !calibLivePose"
+                  @click="useLiveApproachDeg(side)"
+                >
+                  Use current
+                </button>
+              </div>
+            </div>
             <p v-if="calibCapturedPose" class="font-mono text-xs">
               Captured: {{ calibCapturedPose.join(', ') }}
             </p>
