@@ -66,6 +66,7 @@
  *                              park at rest.
  *                              (cMin/cMax are accepted for wire compatibility but
  *                              unused in core mode: no inter-tile random pause.)
+ *   [0x08][x][z][y]    MOVE   move to these angles and stay there (app Go to)
  *   [0x09][servo][deg] SET_MIN set the hard lower limit (deg) for one servo
  *   [0x0A][servo][deg] SET_MAX set the hard upper limit (deg) for one servo
  *   Servo index order on the wire: 0=X, 1=Z, 2=Y
@@ -181,6 +182,7 @@ enum PacketType : uint8_t {
   PKT_SAVE = 0x06,
   PKT_LIST = 0x07,
   PKT_WORD_HUMAN = 0x0B,
+  PKT_MOVE = 0x08,
   PKT_SET_MIN = 0x09,
   PKT_SET_MAX = 0x0A,
 };
@@ -459,6 +461,7 @@ uint8_t expectedPacketLen() {
     case PKT_LIST: return 1;
     case PKT_JOG:  return 3;
     case PKT_GOTO: return 2;
+    case PKT_MOVE: return (uint8_t)(1 + SERVO_COUNT);
     case PKT_SAVE:
       // Every slot carries a single 3-angle pose.
       return (uint8_t)(2 + SERVO_COUNT);
@@ -535,6 +538,14 @@ void handleByte(uint8_t b) {
     }
     case PKT_POSE: notifyPose(); break;
     case PKT_GOTO: goToCell(buf[1]); notifyDone(); break;
+    case PKT_MOVE: {
+      uint8_t pose[SERVO_COUNT];
+      for (uint8_t i = 0; i < SERVO_COUNT; i++) pose[i] = min(buf[1 + i], (uint8_t)180);
+      moveToAbsolute(pose);
+      notifyPose();
+      notifyDone();
+      break;
+    }
     case PKT_SET_MIN:
     case PKT_SET_MAX: {
       uint8_t servo = buf[1];
