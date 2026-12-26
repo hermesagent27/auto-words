@@ -72,14 +72,14 @@ const armSpeedPercent = ref(ARM_SPEED_DEFAULT_PERCENT);
 // pairs, Y the top/bottom pairs; Z (stylus up/down) is never touched.
 const DIR_DEG_MIN = -20;
 const DIR_DEG_MAX = 20;
-const DIR_X_FROM_LEFT_DEG = 0;
-const DIR_X_FROM_RIGHT_DEG = 0;
-const DIR_Y_FROM_TOP_DEG = 0;
-const DIR_Y_FROM_BOTTOM_DEG = 0;
-const dirXFromLeftDeg = ref(DIR_X_FROM_LEFT_DEG);
-const dirXFromRightDeg = ref(DIR_X_FROM_RIGHT_DEG);
-const dirYFromTopDeg = ref(DIR_Y_FROM_TOP_DEG);
-const dirYFromBottomDeg = ref(DIR_Y_FROM_BOTTOM_DEG);
+// Each tile keeps its own four values, saved in localStorage on this device.
+type ApproachDeg = { left: number; right: number; top: number; bottom: number };
+const APPROACH_SIDES = ["left", "right", "top", "bottom"] as const;
+const APPROACH_KEY = "words-approach-v1";
+const approachDeg = ref<ApproachDeg[]>(
+  Array.from({ length: CELL_COUNT }, () => ({ left: 0, right: 0, top: 0, bottom: 0 })),
+);
+const approachTile = ref(0);
 
 const armStatus = ref<string>("unsupported");
 const armError = ref<string | null>(null);
@@ -455,7 +455,7 @@ async function saveCellPose() {
  *
  * Direction correction: when the step into `cell` arrives from a board
  * neighbor (or from the rest pose on the first cell), the app adds the
- * user-set degrees for that direction on that plane axis. X gets the
+ * degrees set on `cell` for that direction on that plane axis. X gets the
  * left/right pair (wire index 0), Y gets the top/bottom pair (wire index 2),
  * Z is left alone. The prior cell's grid position decides the direction; the
  * first cell's "prior" is the rest pose, compared to cell 8's grid slot (row
@@ -477,13 +477,13 @@ function wordToPoseList(cells: number[]): number[] | null {
     let x = pose[0]!;
     let y = pose[2]!;
     if (col > prevCol)
-      x += dirXFromLeftDeg.value; // stepped right, so the arm came from the left
+      x += approachDeg.value[cell]!.left; // stepped right, so the arm came from the left
     else if (col < prevCol)
-      x += dirXFromRightDeg.value; // came from the right
+      x += approachDeg.value[cell]!.right; // came from the right
     if (row > prevRow)
-      y += dirYFromTopDeg.value; // stepped down, so the arm came from above
+      y += approachDeg.value[cell]!.top; // stepped down, so the arm came from above
     else if (row < prevRow)
-      y += dirYFromBottomDeg.value; // came from below
+      y += approachDeg.value[cell]!.bottom; // came from below
     poses.push(clampServoDeg(x), clampServoDeg(pose[1]!), clampServoDeg(y));
   }
   return poses;
@@ -671,10 +671,6 @@ function persistSettings() {
     suggestion: suggestionMode.value,
     camera: cameraWanted.value,
     armSpeedPercent: armSpeedPercent.value,
-    dirXFromLeftDeg: dirXFromLeftDeg.value,
-    dirXFromRightDeg: dirXFromRightDeg.value,
-    dirYFromTopDeg: dirYFromTopDeg.value,
-    dirYFromBottomDeg: dirYFromBottomDeg.value,
   } satisfies Record<string, number | string | boolean>));
   document.cookie = `${SETTINGS_COOKIE}=${value}; ${COOKIE_MAX_AGE}`;
 }
@@ -689,23 +685,51 @@ function applyArmSpeedPercent(value: number) {
   persistSettings();
 }
 
-// Approach-direction degrees. Each clamps into [DIR_DEG_MIN, DIR_DEG_MAX]
-// and persists; the next word queue picks the change up immediately.
-function applyDirXFromLeft(value: number) {
-  dirXFromLeftDeg.value = clampDirDeg(value);
-  persistSettings();
+// Approach-direction degrees for one tile. Clamps into
+// [DIR_DEG_MIN, DIR_DEG_MAX]; the next word queue picks the change up.
+function applyApproachDeg(side: keyof ApproachDeg, value: number) {
+  approachDeg.value[approachTile.value]![side] = clampDirDeg(value);
+  persistApproachDeg();
 }
-function applyDirXFromRight(value: number) {
-  dirXFromRightDeg.value = clampDirDeg(value);
-  persistSettings();
+
+function persistApproachDeg() {
+  try {
+    localStorage.setItem(APPROACH_KEY, JSON.stringify(approachDeg.value));
+  }
+  catch {
+    armError.value = "Couldn't save approach degrees on this device";
+  }
 }
-function applyDirYFromTop(value: number) {
-  dirYFromTopDeg.value = clampDirDeg(value);
-  persistSettings();
-}
-function applyDirYFromBottom(value: number) {
-  dirYFromBottomDeg.value = clampDirDeg(value);
-  persistSettings();
+
+// Loads the per-tile values. On first run, every tile starts from the old
+// global values so play behaves the same until a tile is edited.
+function loadApproachDeg(saved: PersistedSettings | null) {
+  let stored: Partial<ApproachDeg>[] | null = null;
+  try {
+    const parsed = JSON.parse(localStorage.getItem(APPROACH_KEY) ?? "null");
+    if (Array.isArray(parsed))
+      stored = parsed;
+  }
+  catch {
+    // Unreadable storage: fall back to the old global values.
+  }
+  const fallback: ApproachDeg = {
+    left: saved?.dirXFromLeftDeg ?? 0,
+    right: saved?.dirXFromRightDeg ?? 0,
+    top: saved?.dirYFromTopDeg ?? 0,
+    bottom: saved?.dirYFromBottomDeg ?? 0,
+  };
+  approachDeg.value = approachDeg.value.map((_, cell) => {
+    const tile = { ...fallback };
+    for (const side of APPROACH_SIDES) {
+      const value = stored?.[cell]?.[side];
+      if (Number.isFinite(value))
+        tile[side] = clampDirDeg(value!);
+    }
+    return tile;
+  });
+  if (!stored)
+    persistApproachDeg();
 }
 
 const removingWord = ref(false);
@@ -1172,10 +1196,7 @@ onMounted(async () => {
   else {
     armSpeedPercent.value = ARM_SPEED_DEFAULT_PERCENT;
   }
-  dirXFromLeftDeg.value = saved?.dirXFromLeftDeg ?? DIR_X_FROM_LEFT_DEG;
-  dirXFromRightDeg.value = saved?.dirXFromRightDeg ?? DIR_X_FROM_RIGHT_DEG;
-  dirYFromTopDeg.value = saved?.dirYFromTopDeg ?? DIR_Y_FROM_TOP_DEG;
-  dirYFromBottomDeg.value = saved?.dirYFromBottomDeg ?? DIR_Y_FROM_BOTTOM_DEG;
+  loadApproachDeg(saved);
   if (!cameraWanted.value) {
     statusLine.value = "Tap the camera button to start the camera";
   }
@@ -1320,7 +1341,7 @@ const calibrateLabel = computed(() =>
           />
           <div
             v-if="settingsOpen"
-            class="absolute right-0 top-full z-50 mt-1 w-64 rounded-lg border-2 border-base-300 bg-base-200 p-2 shadow-lg"
+            class="absolute right-0 top-full z-50 mt-1 max-h-[75dvh] w-64 overflow-y-auto rounded-lg border-2 border-base-300 bg-base-200 p-2 shadow-lg"
           >
             <p class="text-sm font-semibold">
               Suggest
@@ -1371,61 +1392,40 @@ const calibrateLabel = computed(() =>
               Approach degrees
             </p>
             <p class="mt-0.5 text-xs text-base-content/70">
-              Extra push on X (from the left/right) and Y (from the top/bottom)
-              when a step arrives from that direction, so the arm clears the dead
-              space the exact tap point would leave short.
+              Pick a tile, then set the extra push used when the arm arrives at it
+              from each side.
             </p>
-            <div class="mt-1 space-y-1">
-              <div class="flex items-center gap-2">
-                <span class="w-16 shrink-0 text-xs">X from</span>
+            <div class="mt-1 grid grid-cols-4 gap-1">
+              <button
+                v-for="i in cellCount"
+                :key="i"
+                type="button"
+                class="btn btn-xs"
+                :class="approachTile === i - 1 ? 'btn-primary' : 'btn-ghost'"
+                :aria-pressed="approachTile === i - 1"
+                @click="approachTile = i - 1"
+              >
+                {{ i }}
+              </button>
+            </div>
+            <div class="mt-1 grid grid-cols-2 gap-1">
+              <label
+                v-for="side in APPROACH_SIDES"
+                :key="side"
+                class="flex items-center justify-between gap-1 text-xs"
+              >
+                From {{ side }}
                 <input
+                  :key="`${approachTile}-${side}`"
                   type="number"
                   class="input input-xs w-14"
                   :min="DIR_DEG_MIN"
                   :max="DIR_DEG_MAX"
                   step="1"
-                  :value="dirXFromLeftDeg"
-                  aria-label="X degrees approaching from the left"
-                  @change="applyDirXFromLeft(Number(($event.target as HTMLInputElement).value))"
+                  :value="approachDeg[approachTile]![side]"
+                  @change="applyApproachDeg(side, Number(($event.target as HTMLInputElement).value))"
                 >
-                <span class="text-xs text-base-content/60">left</span>
-                <input
-                  type="number"
-                  class="input input-xs w-14"
-                  :min="DIR_DEG_MIN"
-                  :max="DIR_DEG_MAX"
-                  step="1"
-                  :value="dirXFromRightDeg"
-                  aria-label="X degrees approaching from the right"
-                  @change="applyDirXFromRight(Number(($event.target as HTMLInputElement).value))"
-                >
-                <span class="text-xs text-base-content/60">right</span>
-              </div>
-              <div class="flex items-center gap-2">
-                <span class="w-16 shrink-0 text-xs">Y from</span>
-                <input
-                  type="number"
-                  class="input input-xs w-14"
-                  :min="DIR_DEG_MIN"
-                  :max="DIR_DEG_MAX"
-                  step="1"
-                  :value="dirYFromTopDeg"
-                  aria-label="Y degrees approaching from the top"
-                  @change="applyDirYFromTop(Number(($event.target as HTMLInputElement).value))"
-                >
-                <span class="text-xs text-base-content/60">top</span>
-                <input
-                  type="number"
-                  class="input input-xs w-14"
-                  :min="DIR_DEG_MIN"
-                  :max="DIR_DEG_MAX"
-                  step="1"
-                  :value="dirYFromBottomDeg"
-                  aria-label="Y degrees approaching from the bottom"
-                  @change="applyDirYFromBottom(Number(($event.target as HTMLInputElement).value))"
-                >
-                <span class="text-xs text-base-content/60">bottom</span>
-              </div>
+              </label>
             </div>
             <div class="divider my-2" />
             <p class="text-sm font-semibold">
