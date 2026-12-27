@@ -462,12 +462,52 @@ async function saveCellPose() {
   }
 }
 
+// Bulk Z: the board is flat, so apply one Z change to every saved cell.
+// X/Y and the rest pose are never touched.
+const bulkZ = ref<number | null>(null);
+const bulkZBusy = ref(false);
+
+async function applyZToAllCells(nextZ: (z: number) => number) {
+  if (!armConnected.value || armRestLocked.value || armSending || bulkZBusy.value)
+    return;
+  bulkZBusy.value = true;
+  armError.value = null;
+  try {
+    for (let cell = 0; cell < CELL_COUNT; cell++) {
+      const pose = cellTapPose(cell);
+      if (!pose)
+        continue;
+      pose[1] = clampServoDeg(nextZ(pose[1]!));
+      persistedPoses[cell] = pose;
+      await arm.send.savePose(cell, pose);
+      armReportedPoses[cell] = pose;
+      calibSavedPoses.value = { ...calibSavedPoses.value, [cell]: pose };
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+  catch (error: unknown) {
+    armError.value = error instanceof Error ? error.message : String(error);
+  }
+  finally {
+    bulkZBusy.value = false;
+    schedulePosesSync();
+  }
+}
+
+function setAllZ() {
+  const z = bulkZ.value;
+  if (typeof z !== "number")
+    return;
+  void applyZToAllCells(() => z);
+}
+
 /**
  * The one place a cell becomes servo angles, shared by words and Go to.
  * X uses the cell's left/right approach value and Y its top/bottom value,
  * based on where the arm is coming from. Blank values, and axes that don't
  * change, use the saved pose. Z always comes from the pose. `from` is null
- * when the arm is at rest, which counts as row 2, col 2 (center board).
+ * when the arm is at rest, which sits above and left of the whole board
+ * (virtual row -1, col -1).
  */
 function approachPose(cell: number, from: number | null): number[] | null {
   const pose = cellTapPose(cell);
@@ -475,8 +515,8 @@ function approachPose(cell: number, from: number | null): number[] | null {
     return null;
   const row = Math.floor(cell / 4);
   const col = cell % 4;
-  const prevRow = from === null ? 2 : Math.floor(from / 4);
-  const prevCol = from === null ? 2 : from % 4;
+  const prevRow = from === null ? -1 : Math.floor(from / 4);
+  const prevCol = from === null ? -1 : from % 4;
   const approach = approachDeg.value[cell]!;
   let x = pose[0]!;
   let y = pose[2]!;
@@ -522,22 +562,21 @@ function estimateWordTimeoutMs(item: Extract<ArmQueueItem, { kind: "word" }>): n
   const rest = savedRest && savedRest.length >= SERVO_COUNT
     ? savedRest.slice(0, SERVO_COUNT).map(clampServoDeg)
     : [90, 90, 90];
+  const path = Array.from({ length: poseCount }, (_, i) =>
+    [0, 1, 2].map(s => clampServoDeg(item.poses[i * SERVO_COUNT + s] ?? rest[s]!)));
+  const first = path[0]!;
+  const last = path.at(-1)!;
+  // Hover over the first cell, tap, draw, lift, return to rest.
+  const stops = [rest, [first[0]!, rest[1]!, first[2]!], ...path, [last[0]!, rest[1]!, last[2]!], rest];
   let totalMs = 0;
-  let previous = [...rest];
-  for (let i = 0; i < poseCount; i++) {
-    const pose = [0, 1, 2].map(s => clampServoDeg(item.poses[i * SERVO_COUNT + s] ?? previous[s]!));
-    const maxDelta = Math.max(...[0, 1, 2].map(s => Math.abs(pose[s]! - previous[s]!)));
-    totalMs += maxDelta * item.stepMs;
-    previous = pose;
-  }
-  const restDelta = Math.max(...[0, 1, 2].map(s => Math.abs(rest[s]! - previous[s]!)));
-  totalMs += restDelta * item.stepMs;
+  for (let i = 1; i < stops.length; i++)
+    totalMs += Math.max(...[0, 1, 2].map(s => Math.abs(stops[i]![s]! - stops[i - 1]![s]!))) * item.stepMs;
   const predicted = Math.round(totalMs * 1.6) + ARM_DONE_TIMEOUT_MARGIN_MS;
   return Math.max(ARM_DONE_TIMEOUT_MIN_MS, Math.min(ARM_DONE_TIMEOUT_MAX_MS, predicted));
 }
 
 function sendWordsToArm() {
-  if (!armConnected.value || !frozen.value || !selectedWords.value.length || armSending)
+  if (!armConnected.value || !frozen.value || !selectedWords.value.length || armSending || bulkZBusy.value)
     return;
   if (armRestLocked.value) {
     armError.value = "Rest lock is ON (red button on the arm). Press it again to re-enable commands.";
@@ -1666,6 +1705,40 @@ const calibrateLabel = computed(() =>
                   @change="applyLimit(servo, 'max', Number(($event.target as HTMLInputElement).value))"
                 >
               </span>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="text-xs">Z, all cells</span>
+              <button
+                class="btn btn-xs"
+                :disabled="!armConnected || armRestLocked || armSending || bulkZBusy"
+                @click="applyZToAllCells(z => z - jogSize)"
+              >
+                −{{ jogSize }}°
+              </button>
+              <button
+                class="btn btn-xs"
+                :disabled="!armConnected || armRestLocked || armSending || bulkZBusy"
+                @click="applyZToAllCells(z => z + jogSize)"
+              >
+                +{{ jogSize }}°
+              </button>
+              <input
+                v-model.number="bulkZ"
+                type="number"
+                class="input input-xs w-14"
+                min="0"
+                max="180"
+                placeholder="Z"
+                aria-label="Z angle for all cells"
+              >
+              <button
+                class="btn btn-xs"
+                :disabled="!armConnected || armRestLocked || armSending || bulkZBusy || typeof bulkZ !== 'number'"
+                @click="setAllZ"
+              >
+                Set all
+              </button>
+              <span v-if="bulkZBusy" class="loading loading-spinner loading-xs" />
             </div>
             <div class="flex flex-wrap gap-2">
               <button
