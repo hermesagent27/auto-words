@@ -211,6 +211,10 @@ async function armSendNext(): Promise<void> {
   if (!next) {
     armSending = false;
     finishPlayback();
+    // Every word is done and the arm is parked: rescan once the tiles settle.
+    // (Only here, so a failed send doesn't loop.)
+    if (frozen.value && scanning.value)
+      scheduleBoardRefresh(1000);
     return;
   }
   try {
@@ -655,7 +659,7 @@ function clearRefreshTimer() {
   refreshTimer = null;
 }
 
-function scheduleBoardRefresh() {
+function scheduleBoardRefresh(delayMs = 2500) {
   clearRefreshTimer();
   refreshTimer = setTimeout(() => {
     refreshTimer = null;
@@ -666,7 +670,7 @@ function scheduleBoardRefresh() {
       resetBoard();
       captureSnapshot();
     }
-  }, 2500);
+  }, delayMs);
 }
 
 const settingsOpen = ref(false);
@@ -1090,7 +1094,7 @@ function startScanning() {
     return;
   scanning.value = true;
   scanTimer = setInterval(captureSnapshot, 250);
-  if (frozen.value && !armConnected.value)
+  if (frozen.value && !playbackActive)
     scheduleBoardRefresh();
 }
 
