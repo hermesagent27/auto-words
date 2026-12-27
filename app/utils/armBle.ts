@@ -22,6 +22,7 @@
  *   [0x07]             LIST   request all 16 saved poses plus the rest spot (slot 16),
  *                             then per-axis limits and current rest-lock state
  *   [0x08][x][z][y]    MOVE   move to these angles and stay there
+ *   [0x0C][ease][step][settle][hover] CONFIG motion tuning (not persisted on the arm)
  *   [0x09][servo][deg] SET_MIN set the hard lower limit (deg) for one servo
  *   [0x0A][servo][deg] SET_MAX set the hard upper limit (deg) for one servo
  *   Servo index order: 0=X, 1=Z, 2=Y (the gantry axes; the miniArm joints are gone).
@@ -53,6 +54,7 @@ export const PACKET = {
   MOVE: 0x08,
   SET_MIN: 0x09,
   SET_MAX: 0x0A,
+  CONFIG: 0x0C,
 } as const;
 
 export const NOTIFY_MAGIC = 0xAA;
@@ -271,6 +273,8 @@ export function createArmBle(callbacks: ArmBleCallbacks = {}) {
       ]);
     },
     rest: () => write([PACKET.REST]),
+    config: (easePercent: number, stepMs: number, zSettleMs: number, hoverTimeoutS: number) =>
+      write([PACKET.CONFIG, easePercent, stepMs, Math.round(zSettleMs / 10), hoverTimeoutS]),
     jog: (servo: number, delta: number, quiet = false) => write([PACKET.JOG, servo, delta & 0xFF], quiet),
     readPose: (quiet = false) => write([PACKET.POSE], quiet),
     goToPose: (cell: number) => write([PACKET.GOTO, cell]),
