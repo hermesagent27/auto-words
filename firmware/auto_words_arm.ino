@@ -59,13 +59,12 @@
  *                              three-angle rest pose
  *   [0x07]             LIST   report all 16 saved poses plus the rest pose,
  *                              all per-axis limits, and current rest-lock state
- *   [0x0B][L][step][cMin][cMax][x,y,z x L] WORD_HUMAN play a word path:
+ *   [0x0B][L][step][park][0][x,y,z x L] WORD_HUMAN play a word path:
  *                              L ABSOLUTE poses (one per cell visit), played in
  *                              order with steady straight coordinated moves at
- *                              step ms per degree on the dominant axis, then
- *                              park at rest.
- *                              (cMin/cMax are accepted for wire compatibility but
- *                              unused in core mode: no inter-tile random pause.)
+ *                              step ms per degree on the dominant axis. Then
+ *                              park at rest if park != 0, otherwise just lift Z
+ *                              and wait for the next word.
  *   [0x08][x][z][y]    MOVE   move to these angles and stay there (app Go to)
  *   [0x09][servo][deg] SET_MIN set the hard lower limit (deg) for one servo
  *   [0x0A][servo][deg] SET_MAX set the hard upper limit (deg) for one servo
@@ -204,6 +203,9 @@ static const uint8_t REST_SLOT = CELL_COUNT;
 
 Servo servos[SERVO_COUNT];
 uint8_t currentPose[SERVO_COUNT];
+// millis() when a word ended hovering (not parked); 0 = not hovering.
+unsigned long hoverSince = 0;
+static const unsigned long HOVER_TIMEOUT_MS = 3000;
 uint8_t cellPoses[CELL_COUNT][SERVO_COUNT];  // one 3-angle pose per cell
 uint8_t restPose[SERVO_COUNT];
 uint8_t servoMin[SERVO_COUNT];
@@ -440,14 +442,12 @@ void goToCell(uint8_t cell) {
 
 // playWordHuman: WORD_HUMAN. The app sends L absolute XYZ poses (one per
 // cell visit). Pen up, hover over the first cell, tap down, draw through the
-// remaining cells (Z follows each cell's saved value), lift, park at rest.
+// remaining cells (Z follows each cell's saved value), lift, and park at rest
+// only if this is the last word of the set.
 void playWordHuman(const uint8_t* poses, uint8_t count, uint16_t stepMs,
-                   uint16_t cellMinMs, uint16_t cellMaxMs) {
+                   bool park) {
   uint16_t savedStepMs = moveStepMs;
   moveStepMs = clampMoveStepMs(stepMs);
-  (void)cellMinMs;  // kept on the wire for compatibility; unused in core mode
-  (void)cellMaxMs;
-
   if (!count) { moveStepMs = savedStepMs; notifyDone(); return; }
   for (uint8_t i = 0; i < count; i++) {
     if (restLocked) { goToRest(); moveStepMs = savedStepMs; notifyDone(); return; }
@@ -455,7 +455,12 @@ void playWordHuman(const uint8_t* poses, uint8_t count, uint16_t stepMs,
     if (i == 0) hoverAndTap(pose);
     else moveToAbsolute(pose);
   }
-  goToRest();
+  if (park) {
+    goToRest();
+  } else {
+    moveZ(restPose[AXIS_Z]);  // pen up, stay over the board
+    hoverSince = millis();
+  }
   moveStepMs = savedStepMs;
   notifyDone();
 }
@@ -497,7 +502,7 @@ uint8_t expectedPacketLen() {
     case PKT_SET_MAX: return 3;
     case PKT_WORD_HUMAN:
       if (bufLen < 2) return 0;
-      // opcode + 4-byte header (L, stepMs, cellMin, cellMax) + 3 bytes/pose.
+      // opcode + 4-byte header (L, stepMs, park, unused) + 3 bytes/pose.
       {
         uint16_t total = (uint16_t)5 + (uint16_t)buf[1] * SERVO_COUNT;
         if (total > sizeof(buf)) return 0;
@@ -538,6 +543,9 @@ void handleByte(uint8_t b) {
     return;
   }
 
+  // Any new command ends the hover wait.
+  hoverSince = 0;
+
   // Reject malformed payloads outright rather than acting on garbage.
   if (type == PKT_SAVE) {
     bool ok = buf[1] <= REST_SLOT;
@@ -547,7 +555,7 @@ void handleByte(uint8_t b) {
 
   switch (type) {
     case PKT_WORD_HUMAN:
-      playWordHuman(buf + 5, buf[1], buf[2], buf[3], buf[4]);
+      playWordHuman(buf + 5, buf[1], buf[2], buf[3] != 0);
       break;
     case PKT_REST: goToRest(); notifyDone(); break;
     case PKT_JOG: {
@@ -628,6 +636,7 @@ void pollRestButton() {
   if (btnStable != LOW) return;  // act on press (active low), ignore release.
 
   restLocked = !restLocked;
+  hoverSince = 0;
   if (restLocked) {
     goToRest();
     DBG_PRINTLN(F("REST LOCK on: BLE motion commands ignored until button pressed again"));
@@ -669,4 +678,9 @@ void setup() {
 void loop() {
   pollRestButton();
   while (Serial.available()) handleByte((uint8_t)Serial.read());
+  // Next word never came (app closed, BLE dropped, playback stopped): park.
+  if (hoverSince && !bufLen && millis() - hoverSince > HOVER_TIMEOUT_MS) {
+    hoverSince = 0;
+    goToRest();
+  }
 }
