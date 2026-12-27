@@ -659,7 +659,7 @@ function clearRefreshTimer() {
   refreshTimer = null;
 }
 
-function scheduleBoardRefresh(delayMs = 2500) {
+function scheduleBoardRefresh(delayMs = 500) {
   clearRefreshTimer();
   refreshTimer = setTimeout(() => {
     refreshTimer = null;
