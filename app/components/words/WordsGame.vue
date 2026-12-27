@@ -89,9 +89,9 @@ const armRestLocked = ref(false);
 
 /**
  * One queued arm word to play: absolute XYZ poses at a steady stepMs per
- * degree. Words run back-to-back; the firmware parks at rest after each.
+ * degree. Words run back-to-back; the firmware parks at rest after the last.
  */
-type ArmQueueItem = { kind: "word"; stepMs: number; cellMinMs: number; cellMaxMs: number; poses: number[] };
+type ArmQueueItem = { kind: "word"; stepMs: number; park: boolean; poses: number[] };
 const armSendQueue: ArmQueueItem[] = [];
 let armSending = false;
 let armDoneTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -218,7 +218,7 @@ async function armSendNext(): Promise<void> {
     return;
   }
   try {
-    await arm.send.wordHuman(next.stepMs, next.cellMinMs, next.cellMaxMs, next.poses);
+    await arm.send.wordHuman(next.stepMs, next.park, next.poses);
     if (armDoneTimeout !== null)
       clearTimeout(armDoneTimeout);
     const timeoutMs = estimateWordTimeoutMs(next);
@@ -537,17 +537,28 @@ function approachPose(cell: number, from: number | null): number[] | null {
 
 /**
  * Build the XYZ pose list for one word. Returns null if any cell has no saved
- * pose yet. The firmware parks at rest after each word.
+ * pose yet. `from` is where the arm starts (null = rest). Cells in the middle
+ * of a straight run are left out so the stylus doesn't stop on them.
  */
-function wordToPoseList(cells: number[]): number[] | null {
+function wordToPoseList(cells: number[], from: number | null): number[] | null {
   const poses: number[] = [];
   for (let i = 0; i < cells.length; i++) {
-    const pose = approachPose(cells[i]!, i > 0 ? cells[i - 1]! : null);
+    const pose = approachPose(cells[i]!, i > 0 ? cells[i - 1]! : from);
     if (!pose)
       return null;
-    poses.push(...pose);
+    if (!isMidLine(cells, i))
+      poses.push(...pose);
   }
   return poses;
+}
+
+// True when cell i sits halfway between its neighbors (row, column or diagonal).
+function isMidLine(cells: number[], i: number): boolean {
+  if (i === 0 || i === cells.length - 1)
+    return false;
+  const [a, b, c] = [cells[i - 1]!, cells[i]!, cells[i + 1]!];
+  const row = (cell: number) => Math.floor(cell / 4);
+  return row(a) + row(c) === 2 * row(b) && (a % 4) + (c % 4) === 2 * (b % 4) && a !== c;
 }
 
 function clampServoDeg(value: number): number {
@@ -590,30 +601,28 @@ function sendWordsToArm() {
   stopPlayback();
 
   // Core mode: each suggested word is one PLAY item at the current speed.
-  // Words run back-to-back, no flubs, no via-points, no inter-word pause.
-  // cellMin/cellMax ride the packet for wire compatibility but the firmware
-  // ignores them in core mode.
+  // Words run back-to-back; only the last one of the set parks at rest.
   const stepMs = speedPercentToStepMs(armSpeedPercent.value);
-  const cellMin = 0;
-  const cellMax = 0;
 
   const items: ArmQueueItem[] = [];
+  let from: number | null = null;
   for (let index = 0; index < selectedWords.value.length; index++) {
     const word = selectedWords.value[index]!;
     const cells = currentCellIndices(word, selectedWords.value.slice(0, index));
-    const poses = wordToPoseList(cells);
+    const poses = wordToPoseList(cells, from);
     if (!poses) {
       armError.value = "Uncalibrated cells in this word — save a pose for each cell first";
       stopPlayback();
       return;
     }
-    items.push({ kind: "word", stepMs, cellMinMs: cellMin, cellMaxMs: cellMax, poses });
+    items.push({ kind: "word", stepMs, park: index === selectedWords.value.length - 1, poses });
+    from = cells.at(-1) ?? from;
   }
 
   armSendQueue.push(...items);
   armSending = true;
   playbackActive = true;
-  lastGoToCell = null; // words end parked at rest
+  lastGoToCell = null; // the set ends parked at rest
   statusLine.value = `Sending ${items.length} word${items.length === 1 ? "" : "s"} to the arm…`;
   void armSendNext();
 }
@@ -659,7 +668,7 @@ function clearRefreshTimer() {
   refreshTimer = null;
 }
 
-function scheduleBoardRefresh(delayMs = 500) {
+function scheduleBoardRefresh(delayMs = 2500) {
   clearRefreshTimer();
   refreshTimer = setTimeout(() => {
     refreshTimer = null;
