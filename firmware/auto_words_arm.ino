@@ -130,6 +130,8 @@ static const uint16_t MOVE_STEP_MS      = 20;  // interpolation tick, default
 static const uint16_t MOVE_STEP_MS_MIN  = 5;   // WORD_HUMAN clamp floor
 static const uint16_t MOVE_STEP_MS_MAX  = 200; // WORD_HUMAN clamp ceiling
 static const uint16_t REST_TIMEOUT_MS   = 1500;
+static const uint16_t Z_SETTLE_MS       = 100;  // let servos arrive around a tap/lift
+static const uint8_t  AXIS_Z            = 1;    // wire order: X, Z, Y
 
 // BLE UART. HM-10-class modules default to 9600 baud; the app writes packets
 // and listens for notifications on this link.
@@ -385,7 +387,7 @@ void savePosesToEeprom() {
   EEPROM.write(EEPROM_MAGIC_ADDR, EEPROM_MAGIC);
   for (uint8_t c = 0; c < CELL_COUNT; c++)
     for (uint8_t s = 0; s < SERVO_COUNT; s++)
-      EEPROM.write(EEPROM_POSE_BASE + c * EEPROM_POSE_STRIDE + s, cellPoses[c][s]);
+      EEPROM.update(EEPROM_POSE_BASE + c * EEPROM_POSE_STRIDE + s, cellPoses[c][s]);
 }
 
 void saveRestToEeprom() {
@@ -400,21 +402,45 @@ void saveLimitToEeprom(uint8_t servo) {
   EEPROM.write(EEPROM_LIMIT_MAGIC_ADDR, EEPROM_MAGIC);
 }
 
+// Move X and Y together; Z stays where it is.
+void moveXY(const uint8_t* pose) {
+  uint8_t target[SERVO_COUNT] = { pose[0], currentPose[AXIS_Z], pose[2] };
+  moveToAbsolute(target);
+}
+
+// Move Z only (tap or lift), settling before and after so XY isn't still
+// travelling when the stylus touches.
+void moveZ(uint8_t z) {
+  uint8_t target[SERVO_COUNT] = { currentPose[0], z, currentPose[2] };
+  delay(Z_SETTLE_MS);
+  moveToAbsolute(target);
+  delay(Z_SETTLE_MS);
+  discardIncoming();
+}
+
+// Lift to the rest pose's Z (pen up), travel, then lower onto the target.
+void hoverAndTap(const uint8_t* pose) {
+  moveZ(restPose[AXIS_Z]);
+  moveXY(pose);
+  moveZ(pose[AXIS_Z]);
+}
+
+// Pen up first, then X/Y home.
 void goToRest() {
-  moveToAbsolute(restPose);
+  moveZ(restPose[AXIS_Z]);
+  moveXY(restPose);
 }
 
 void goToCell(uint8_t cell) {
   if (cell == REST_SLOT) { goToRest(); return; }
   if (cell >= CELL_COUNT) return;
   // GOTO targets the cell's one saved pose.
-  moveToAbsolute(cellPoses[cell]);
+  hoverAndTap(cellPoses[cell]);
 }
 
 // playWordHuman: WORD_HUMAN. The app sends L absolute XYZ poses (one per
-// cell visit); the firmware plays them in order at stepMs per tick, then
-// parks at rest. Steady straight moves only: no easing, no bow, no dwell, no
-// pauses.
+// cell visit). Pen up, hover over the first cell, tap down, draw through the
+// remaining cells (Z follows each cell's saved value), lift, park at rest.
 void playWordHuman(const uint8_t* poses, uint8_t count, uint16_t stepMs,
                    uint16_t cellMinMs, uint16_t cellMaxMs) {
   uint16_t savedStepMs = moveStepMs;
@@ -425,7 +451,9 @@ void playWordHuman(const uint8_t* poses, uint8_t count, uint16_t stepMs,
   if (!count) { moveStepMs = savedStepMs; notifyDone(); return; }
   for (uint8_t i = 0; i < count; i++) {
     if (restLocked) { goToRest(); moveStepMs = savedStepMs; notifyDone(); return; }
-    moveToAbsolute(poses + (uint16_t)i * SERVO_COUNT);
+    const uint8_t* pose = poses + (uint16_t)i * SERVO_COUNT;
+    if (i == 0) hoverAndTap(pose);
+    else moveToAbsolute(pose);
   }
   goToRest();
   moveStepMs = savedStepMs;
@@ -541,7 +569,7 @@ void handleByte(uint8_t b) {
     case PKT_MOVE: {
       uint8_t pose[SERVO_COUNT];
       for (uint8_t i = 0; i < SERVO_COUNT; i++) pose[i] = min(buf[1 + i], (uint8_t)180);
-      moveToAbsolute(pose);
+      hoverAndTap(pose);
       notifyPose();
       notifyDone();
       break;
