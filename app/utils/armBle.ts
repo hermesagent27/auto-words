@@ -6,14 +6,13 @@
  * read/write/notify characteristic carrying our packet protocol.
  *
  * Packet bytes (one packet per write, app -> arm):
- *   [0x0B][L][step][cMin][cMax][x,y,z x L]  WORD_HUMAN
+ *   [0x0B][L][step][park][0][x,y,z x L]  WORD_HUMAN
  *                                          play: L ABSOLUTE XYZ poses (one per
  *                                          cell visit, already direction-corrected
  *                                          by the app), played in order with steady
  *                                          straight coordinated moves at step ms per
  *                                          degree on the dominant axis, then park at
- *                                          rest. cMin/cMax are accepted for wire
- *                                          compatibility but unused by the firmware.
+ *                                          rest if park is 1, else only lift Z.
  *   [0x02]             REST   move to rest pose
  *   [0x03][servo][delta] JOG   jog one servo, delta is int8 degrees
  *   [0x04]             POSE   request the current servo pose report
@@ -73,12 +72,8 @@ export const ARM_STEP_MS_FIRMWARE_MAX = 200;
 export const SERVO_COUNT = 3; // gantry: X (ch1/D7), Z (ch3/D5), Y (ch5/D3)
 export const CELL_COUNT = 16;
 export const REST_SLOT = CELL_COUNT;
-// Firmware clamps the per-tile random pause band into this range.
-export const CELL_PAUSE_FIRMWARE_MIN = 20;
-// WORD_HUMAN encodes cMin/cMax as uint8, so on-wire max is 255 ms.
-export const CELL_PAUSE_FIRMWARE_MAX = 255;
 // Firmware RX buffer is 128 bytes and WORD_HUMAN uses:
-// [opcode][L][step][cMin][cMax][x,y,z x L] -> 5 + 3L bytes.
+// [opcode][L][step][park][0][x,y,z x L] -> 5 + 3L bytes.
 export const WORD_HUMAN_FIRMWARE_MAX_POSES = 40;
 
 export type ArmStatus = "unsupported" | "disconnected" | "connecting" | "connected";
@@ -254,8 +249,9 @@ export function createArmBle(callbacks: ArmBleCallbacks = {}) {
   const send = {
     // Core play: poses is L absolute [x,y,z] triples (each already
     // direction-corrected by the caller); the firmware plays them in order at
-    // stepMs per degree on the dominant axis, then parks at rest.
-    wordHuman: (stepMs: number, cellMin: number, cellMax: number, poses: number[]) => {
+    // stepMs per degree on the dominant axis, then parks at rest if park is
+    // set, otherwise lifts Z and waits for the next word.
+    wordHuman: (stepMs: number, park: boolean, poses: number[]) => {
       const poseCount = Math.floor(poses.length / SERVO_COUNT);
       if (poseCount > WORD_HUMAN_FIRMWARE_MAX_POSES) {
         throw new Error(
@@ -269,8 +265,8 @@ export function createArmBle(callbacks: ArmBleCallbacks = {}) {
         PACKET.WORD_HUMAN,
         poseCount,
         Math.max(ARM_STEP_MS_FIRMWARE_MIN, Math.min(ARM_STEP_MS_FIRMWARE_MAX, Math.round(stepMs))) & 0xFF,
-        Math.max(CELL_PAUSE_FIRMWARE_MIN, Math.min(CELL_PAUSE_FIRMWARE_MAX, Math.round(cellMin))) & 0xFF,
-        Math.max(CELL_PAUSE_FIRMWARE_MIN, Math.min(CELL_PAUSE_FIRMWARE_MAX, Math.round(cellMax))) & 0xFF,
+        park ? 1 : 0,
+        0, // unused
         ...poseBytes,
       ]);
     },
