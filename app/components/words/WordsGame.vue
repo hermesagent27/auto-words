@@ -50,18 +50,40 @@ let scanContext: CanvasRenderingContext2D | null = null;
 
 // Arm play speed. The Settings slider is 0..100% "motor speed"; internally
 // that maps onto the per-word interpolation step delay the firmware honors:
-// 100% = ARM_SPEED_FASTEST_STEP_MS (fastest safe slew), 0% =
-// ARM_SPEED_SLOWEST_STEP_MS. A word in flight keeps its own rate.
-const ARM_SPEED_SLOWEST_STEP_MS = 60;
-const ARM_SPEED_FASTEST_STEP_MS = 10;
+// 100% = the "Speed 100%" tuning value, 0% =
+// the "Speed 0%" tuning value. A word in flight keeps its own rate.
+// Everything adjustable from Settings. Saved in the settings cookie.
+const TUNING = [
+  { group: "Arm motion", key: "easePct", label: "Easing % (0 = off)", def: 100, min: 0, max: 100, step: 5 },
+  { group: "Arm motion", key: "slowStepMs", label: "Speed 0% (ms/°)", def: 60, min: 5, max: 200, step: 1 },
+  { group: "Arm motion", key: "fastStepMs", label: "Speed 100% (ms/°)", def: 10, min: 5, max: 200, step: 1 },
+  { group: "Arm motion", key: "parkStepMs", label: "Rest/jog speed (ms/°)", def: 20, min: 5, max: 200, step: 1 },
+  { group: "Arm motion", key: "zSettleMs", label: "Z settle (ms)", def: 100, min: 0, max: 2550, step: 10 },
+  { group: "Arm motion", key: "hoverS", label: "Idle auto-park (s)", def: 3, min: 1, max: 60, step: 1 },
+  { group: "Words", key: "wordsPerSet", label: "Words per set", def: 4, min: 1, max: 10, step: 1 },
+  { group: "Words", key: "topCombos", label: "Random pick from top", def: 3, min: 1, max: 10, step: 1 },
+  { group: "Scanning", key: "rescanMs", label: "Rescan after set (ms)", def: 500, min: 0, max: 10000, step: 100 },
+  { group: "Scanning", key: "refreshMs", label: "No-arm refresh (ms)", def: 2500, min: 500, max: 20000, step: 100 },
+  { group: "Scanning", key: "scanMs", label: "Scan interval (ms)", def: 250, min: 100, max: 2000, step: 50 },
+  { group: "Jog", key: "jogDelayMs", label: "Hold delay (ms)", def: 350, min: 100, max: 2000, step: 50 },
+  { group: "Jog", key: "jogRepeatMs", label: "Repeat every (ms)", def: 150, min: 50, max: 1000, step: 10 },
+  { group: "Timeouts", key: "doneMinS", label: "Arm reply min (s)", def: 20, min: 5, max: 120, step: 1 },
+  { group: "Timeouts", key: "doneMarginS", label: "Arm reply margin (s)", def: 5, min: 0, max: 60, step: 1 },
+  { group: "Timeouts", key: "doneMaxS", label: "Arm reply max (s)", def: 180, min: 20, max: 600, step: 5 },
+  { group: "View", key: "zoomMargin", label: "Zoom margin", def: 1.08, min: 1, max: 2, step: 0.01 },
+  { group: "View", key: "zoomMax", label: "Max zoom", def: 4, min: 1, max: 8, step: 0.5 },
+  { group: "View", key: "zoomEaseMs", label: "Zoom easing (ms)", def: 260, min: 0, max: 2000, step: 10 },
+] as const;
+type TuneKey = typeof TUNING[number]["key"];
+const tune = reactive(Object.fromEntries(TUNING.map(t => [t.key, t.def])) as Record<TuneKey, number>);
 const ARM_SPEED_DEFAULT_PERCENT = 52; // 52% ~= the firmware's old 20 ms stock rate
 
 function speedPercentToStepMs(percent: number): number {
   const clamped = Math.min(100, Math.max(0, Math.round(percent)));
-  return Math.round(ARM_SPEED_SLOWEST_STEP_MS + (ARM_SPEED_FASTEST_STEP_MS - ARM_SPEED_SLOWEST_STEP_MS) * (clamped / 100));
+  return Math.round(tune.slowStepMs + (tune.fastStepMs - tune.slowStepMs) * (clamped / 100));
 }
 function stepMsToSpeedPercent(stepMs: number): number {
-  return Math.round(100 * (stepMs - ARM_SPEED_SLOWEST_STEP_MS) / (ARM_SPEED_FASTEST_STEP_MS - ARM_SPEED_SLOWEST_STEP_MS));
+  return Math.round(100 * (stepMs - tune.slowStepMs) / (tune.fastStepMs - tune.slowStepMs));
 }
 const armSpeedPercent = ref(ARM_SPEED_DEFAULT_PERCENT);
 
@@ -89,15 +111,15 @@ const armRestLocked = ref(false);
 
 /**
  * One queued arm word to play: absolute XYZ poses at a steady stepMs per
- * degree. Words run back-to-back; the firmware parks at rest after the last.
+ * degree. Words run back-to-back; the app sends REST after the last.
  */
-type ArmQueueItem = { kind: "word"; stepMs: number; park: boolean; poses: number[] };
+type ArmQueueItem = { kind: "word"; stepMs: number; poses: number[] };
 const armSendQueue: ArmQueueItem[] = [];
 let armSending = false;
+// True while the end-of-set REST is in flight; new words wait for its DONE.
+let armResting = false;
+let armRestTimer: ReturnType<typeof setTimeout> | null = null;
 let armDoneTimeout: ReturnType<typeof setTimeout> | null = null;
-const ARM_DONE_TIMEOUT_MIN_MS = 20000;
-const ARM_DONE_TIMEOUT_MARGIN_MS = 5000;
-const ARM_DONE_TIMEOUT_MAX_MS = 180000;
 
 const armBleSupported = ref(false);
 const calibrateOpen = ref(false);
@@ -157,12 +179,18 @@ function loadPersistedArmPoses(): Promise<void> {
 const arm = createArmBle({
   onStatus: (status) => {
     armStatus.value = status;
+    if (status !== "connected")
+      endRest();
     // Pulled the plug mid-lock? Without the arm there is no DONE to rescan
     // on, so fall back to the no-arm time-based refresh.
     if (status !== "connected" && frozen.value && !playbackActive && scanning.value)
       scheduleBoardRefresh();
   },
   onDone: () => {
+    if (armResting) {
+      endRest();
+      return;
+    }
     if (armDoneTimeout !== null)
       clearTimeout(armDoneTimeout);
     armDoneTimeout = null;
@@ -173,6 +201,7 @@ const arm = createArmBle({
     if (locked) {
       lastGoToCell = null;
       stopJogHold();
+      endRest();
       armError.value = "Rest lock is ON (red button on the arm). Press it again to re-enable commands.";
     }
     else {
@@ -204,21 +233,43 @@ const arm = createArmBle({
   onError: message => (armError.value = message),
 });
 
+function endRest() {
+  if (!armResting)
+    return;
+  armResting = false;
+  if (armRestTimer !== null)
+    clearTimeout(armRestTimer);
+  armRestTimer = null;
+  if (armSending)
+    void armSendNext();
+}
+
+function restAfterSet() {
+  armResting = true;
+  armRestTimer = setTimeout(endRest, tune.doneMinS * 1000);
+  arm.send.rest().catch((error: unknown) => {
+    armError.value = error instanceof Error ? error.message : String(error);
+    endRest();
+  });
+}
+
 async function armSendNext(): Promise<void> {
   if (!armSending)
     return;
   const next = armSendQueue.shift();
   if (!next) {
     armSending = false;
+    restAfterSet();
     finishPlayback();
-    // Every word is done and the arm is parked: rescan once the tiles settle.
+    // Every word is done: rescan while the arm heads back to rest.
     // (Only here, so a failed send doesn't loop.)
     if (frozen.value && scanning.value)
-      scheduleBoardRefresh(1000);
+      scheduleBoardRefresh(tune.rescanMs);
     return;
   }
   try {
-    await arm.send.wordHuman(next.stepMs, next.park, next.poses);
+    await sendArmConfig();
+    await arm.send.wordHuman(next.stepMs, false, next.poses);
     if (armDoneTimeout !== null)
       clearTimeout(armDoneTimeout);
     const timeoutMs = estimateWordTimeoutMs(next);
@@ -311,6 +362,7 @@ async function connectArm() {
   await arm.connect();
   if (arm.connected) {
     await loadPersistedArmPoses();
+    await sendArmConfig();
     await arm.send.listPoses();
     await new Promise(resolve => setTimeout(resolve, 1000)); // let the LIST replies land
     try {
@@ -341,8 +393,6 @@ async function armRest() {
 // The firmware now emits a POSE report after EVERY jog (tap or hold-tick) the
 // instant the eased move lands, so the live readout tracks the arm with no
 // release-time readPose and no BLE round-trip guessing at the move duration.
-const JOG_HOLD_DELAY_MS = 350;
-const JOG_REPEAT_MS = 150;
 
 let jogDelayTimer: ReturnType<typeof setTimeout> | null = null;
 let jogRepeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -402,8 +452,8 @@ function startJogHold(servo: number, delta: number) {
     jogDelayTimer = null;
     jogRepeatTimer = setInterval(() => {
       void jogServo(servo, delta, true);
-    }, JOG_REPEAT_MS);
-  }, JOG_HOLD_DELAY_MS);
+    }, tune.jogRepeatMs);
+  }, tune.jogDelayMs);
 }
 
 function stopJogHold() {
@@ -537,8 +587,7 @@ function approachPose(cell: number, from: number | null): number[] | null {
 
 /**
  * Build the XYZ pose list for one word. Returns null if any cell has no saved
- * pose yet. `from` is where the arm starts (null = rest). Cells in the middle
- * of a straight run are left out so the stylus doesn't stop on them.
+ * pose yet. `from` is where the arm starts (null = rest).
  */
 function wordToPoseList(cells: number[], from: number | null): number[] | null {
   const poses: number[] = [];
@@ -546,19 +595,9 @@ function wordToPoseList(cells: number[], from: number | null): number[] | null {
     const pose = approachPose(cells[i]!, i > 0 ? cells[i - 1]! : from);
     if (!pose)
       return null;
-    if (!isMidLine(cells, i))
-      poses.push(...pose);
+    poses.push(...pose);
   }
   return poses;
-}
-
-// True when cell i sits halfway between its neighbors (row, column or diagonal).
-function isMidLine(cells: number[], i: number): boolean {
-  if (i === 0 || i === cells.length - 1)
-    return false;
-  const [a, b, c] = [cells[i - 1]!, cells[i]!, cells[i + 1]!];
-  const row = (cell: number) => Math.floor(cell / 4);
-  return row(a) + row(c) === 2 * row(b) && (a % 4) + (c % 4) === 2 * (b % 4) && a !== c;
 }
 
 function clampServoDeg(value: number): number {
@@ -572,7 +611,7 @@ function randInt(lo: number, hi: number): number {
 function estimateWordTimeoutMs(item: Extract<ArmQueueItem, { kind: "word" }>): number {
   const poseCount = Math.floor(item.poses.length / SERVO_COUNT);
   if (!poseCount)
-    return ARM_DONE_TIMEOUT_MIN_MS;
+    return tune.doneMinS * 1000;
   const savedRest = calibSavedPoses.value[REST_SLOT];
   const rest = savedRest && savedRest.length >= SERVO_COUNT
     ? savedRest.slice(0, SERVO_COUNT).map(clampServoDeg)
@@ -586,8 +625,8 @@ function estimateWordTimeoutMs(item: Extract<ArmQueueItem, { kind: "word" }>): n
   let totalMs = 0;
   for (let i = 1; i < stops.length; i++)
     totalMs += Math.max(...[0, 1, 2].map(s => Math.abs(stops[i]![s]! - stops[i - 1]![s]!))) * item.stepMs;
-  const predicted = Math.round(totalMs * 1.6) + ARM_DONE_TIMEOUT_MARGIN_MS;
-  return Math.max(ARM_DONE_TIMEOUT_MIN_MS, Math.min(ARM_DONE_TIMEOUT_MAX_MS, predicted));
+  const predicted = Math.round(totalMs * 1.6 + tune.zSettleMs * 4) + tune.doneMarginS * 1000;
+  return Math.max(tune.doneMinS * 1000, Math.min(tune.doneMaxS * 1000, predicted));
 }
 
 function sendWordsToArm() {
@@ -601,7 +640,7 @@ function sendWordsToArm() {
   stopPlayback();
 
   // Core mode: each suggested word is one PLAY item at the current speed.
-  // Words run back-to-back; only the last one of the set parks at rest.
+  // Words run back-to-back; the arm parks after the whole set.
   const stepMs = speedPercentToStepMs(armSpeedPercent.value);
 
   const items: ArmQueueItem[] = [];
@@ -615,7 +654,7 @@ function sendWordsToArm() {
       stopPlayback();
       return;
     }
-    items.push({ kind: "word", stepMs, park: index === selectedWords.value.length - 1, poses });
+    items.push({ kind: "word", stepMs, poses });
     from = cells.at(-1) ?? from;
   }
 
@@ -624,7 +663,8 @@ function sendWordsToArm() {
   playbackActive = true;
   lastGoToCell = null; // the set ends parked at rest
   statusLine.value = `Sending ${items.length} word${items.length === 1 ? "" : "s"} to the arm…`;
-  void armSendNext();
+  if (!armResting)
+    void armSendNext();
 }
 
 // ---------------------------------------------------------------------------
@@ -668,7 +708,7 @@ function clearRefreshTimer() {
   refreshTimer = null;
 }
 
-function scheduleBoardRefresh(delayMs = 2500) {
+function scheduleBoardRefresh(delayMs = tune.refreshMs) {
   clearRefreshTimer();
   refreshTimer = setTimeout(() => {
     refreshTimer = null;
@@ -691,6 +731,7 @@ type PersistedSettings = {
   suggestion: SuggestionMode;
   camera: boolean;
   armSpeedPercent?: number;
+  tune?: Partial<Record<TuneKey, number>>;
   // Legacy (v0.5.x): the raw ms/deg slider value. Migrated to a percent on
   // read, then dropped on the next persist.
   armMoveStepMs?: number;
@@ -713,6 +754,7 @@ function readSettingsCookie(): PersistedSettings | null {
     return {
       suggestion,
       camera: parsed.camera === true,
+      tune: parsed.tune,
       armSpeedPercent: Number.isFinite(Number(parsed.armSpeedPercent))
         ? Math.min(100, Math.max(0, Math.round(Number(parsed.armSpeedPercent))))
         : undefined,
@@ -729,11 +771,45 @@ function persistSettings() {
     suggestion: suggestionMode.value,
     camera: cameraWanted.value,
     armSpeedPercent: armSpeedPercent.value,
-  } satisfies Record<string, number | string | boolean>));
+    tune: { ...tune },
+  } satisfies PersistedSettings));
   document.cookie = `${SETTINGS_COOKIE}=${value}; ${COOKIE_MAX_AGE}`;
 }
 
 const wordToRemove = ref("");
+
+function setTune(key: TuneKey, value: unknown) {
+  const t = TUNING.find(item => item.key === key)!;
+  const n = typeof value === "number" && Number.isFinite(value) ? value : t.def;
+  tune[key] = clamp(n, t.min, t.max);
+}
+
+let configTimer: ReturnType<typeof setTimeout> | null = null;
+
+function sendArmConfig() {
+  return arm.send.config(tune.easePct, tune.parkStepMs, tune.zSettleMs, tune.hoverS);
+}
+
+function applyTune(key: TuneKey, raw: string) {
+  setTune(key, raw === "" ? undefined : Number(raw));
+  persistSettings();
+  if (key === "scanMs" && scanTimer) {
+    clearInterval(scanTimer);
+    scanTimer = setInterval(captureSnapshot, tune.scanMs);
+  }
+  if (configTimer !== null)
+    clearTimeout(configTimer);
+  configTimer = setTimeout(() => {
+    // A busy arm drops packets; the next word resends the config anyway.
+    if (armConnected.value && !armSending && !armResting)
+      void sendArmConfig().catch(() => {});
+  }, 300);
+}
+
+function resetTune() {
+  for (const t of TUNING)
+    applyTune(t.key, "");
+}
 
 // Arm play-speed slider (0..100%). Every change persists so the next word
 // queue goes out at this rate; the in-flight word (if any) keeps its own
@@ -871,10 +947,10 @@ function solveCurrent(board: Tile[][]) {
 function pickRandomTopCombination(board: Tile[][], mode: SuggestionMode): ScoredWord[] {
   if (!trie.value)
     return [];
-  const combos = suggestedCombinations(board, trie.value, mode, 3);
+  const combos = suggestedCombinations(board, trie.value, mode, tune.topCombos);
   if (!combos.length)
     return [];
-  return combos[randInt(0, combos.length - 1)]!.slice(0, 4);
+  return combos[randInt(0, combos.length - 1)]!.slice(0, tune.wordsPerSet);
 }
 
 function applySuggestionMode(mode: SuggestionMode) {
@@ -919,16 +995,12 @@ function colorAt(index: number): string {
  * apart by fractional anti-aliasing. Changes are smoothed with a deadband and
  * eased transitions to keep the live feed from jittering during scanning.
  */
-const ZOOM_MARGIN = 1.08;
-const ZOOM_MAX_SCALE = 4;
 
 type ZoomTarget = { scale: number; ratioX: number; ratioY: number };
 const zoomCurrent = ref<ZoomTarget | null>(null);
 const zoomStyle = ref("scale(1)");
 let zoomAnimation: number | null = null;
 let zoomFrom: { target: ZoomTarget; started: number } | null = null;
-
-const zoomEaseMs = 260;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -984,7 +1056,7 @@ function computeZoomTarget(): ZoomTarget | null {
     return null;
   const viewW = container.clientWidth / fit;
   const viewH = container.clientHeight / fit;
-  const scale = clamp(Math.min(viewW / (boxW * ZOOM_MARGIN), viewH / (boxH * ZOOM_MARGIN)), 1, ZOOM_MAX_SCALE);
+  const scale = clamp(Math.min(viewW / (boxW * tune.zoomMargin), viewH / (boxH * tune.zoomMargin)), 1, tune.zoomMax);
   return {
     scale,
     ratioX: (Math.min(...xs) + boxW / 2) / frame.width,
@@ -1001,7 +1073,7 @@ function animateZoom(from: ZoomTarget, to: ZoomTarget) {
   const started = performance.now();
   zoomFrom = { target: from, started };
   const step = (now: number) => {
-    const progress = clamp((now - started) / zoomEaseMs, 0, 1);
+    const progress = clamp((now - started) / Math.max(1, tune.zoomEaseMs), 0, 1);
     const eased = easeInOut(progress);
     zoomCurrent.value = {
       scale: from.scale + (to.scale - from.scale) * eased,
@@ -1102,7 +1174,7 @@ function startScanning() {
   if (scanTimer)
     return;
   scanning.value = true;
-  scanTimer = setInterval(captureSnapshot, 250);
+  scanTimer = setInterval(captureSnapshot, tune.scanMs);
   if (frozen.value && !playbackActive)
     scheduleBoardRefresh();
 }
@@ -1267,6 +1339,8 @@ onMounted(async () => {
   const saved = readSettingsCookie();
   suggestionMode.value = saved?.suggestion ?? "score";
   cameraWanted.value = saved?.camera === true;
+  for (const t of TUNING)
+    setTune(t.key, saved?.tune?.[t.key]);
   // Speed: prefer the new 0..100% setting; fall back to migrating the legacy
   // raw ms/deg value once, else the default.
   if (saved?.armSpeedPercent !== undefined) {
@@ -1274,7 +1348,7 @@ onMounted(async () => {
   }
   else if (saved?.armMoveStepMs !== undefined) {
     armSpeedPercent.value = stepMsToSpeedPercent(
-      Math.min(ARM_SPEED_SLOWEST_STEP_MS, Math.max(ARM_SPEED_FASTEST_STEP_MS, saved.armMoveStepMs)),
+      Math.min(tune.slowStepMs, Math.max(tune.fastStepMs, saved.armMoveStepMs)),
     );
   }
   else {
@@ -1425,7 +1499,7 @@ const calibrateLabel = computed(() =>
           />
           <div
             v-if="settingsOpen"
-            class="absolute right-0 top-full z-50 mt-1 w-64 rounded-lg border-2 border-base-300 bg-base-200 p-2 shadow-lg"
+            class="absolute right-0 top-full z-50 mt-1 max-h-[70dvh] w-72 overflow-y-auto rounded-lg border-2 border-base-300 bg-base-200 p-2 shadow-lg"
           >
             <p class="text-sm font-semibold">
               Suggest
@@ -1471,6 +1545,27 @@ const calibrateLabel = computed(() =>
               >
               <span class="w-12 shrink-0 text-right font-mono text-xs">{{ armSpeedPercent }}%</span>
             </div>
+            <div class="divider my-2" />
+            <template v-for="(t, i) in TUNING" :key="t.key">
+              <p v-if="t.group !== TUNING[i - 1]?.group" class="mt-2 text-sm font-semibold">
+                {{ t.group }}
+              </p>
+              <label class="mt-1 flex items-center justify-between gap-2 text-xs">
+                <span>{{ t.label }}</span>
+                <input
+                  type="number"
+                  class="input input-xs w-20"
+                  :min="t.min"
+                  :max="t.max"
+                  :step="t.step"
+                  :value="tune[t.key]"
+                  @change="applyTune(t.key, ($event.target as HTMLInputElement).value)"
+                >
+              </label>
+            </template>
+            <button type="button" class="btn btn-xs btn-ghost mt-2" @click="resetTune">
+              Reset to defaults
+            </button>
             <div class="divider my-2" />
             <p class="text-sm font-semibold">
               Remove a word
