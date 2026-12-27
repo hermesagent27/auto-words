@@ -66,6 +66,8 @@
  *                              park at rest if park != 0, otherwise just lift Z
  *                              and wait for the next word.
  *   [0x08][x][z][y]    MOVE   move to these angles and stay there (app Go to)
+ *   [0x0C][ease][step][settle][hover] CONFIG ease 0..100 %, rest/jog ms per
+ *                              degree, Z settle in 10 ms units, hover timeout s
  *   [0x09][servo][deg] SET_MIN set the hard lower limit (deg) for one servo
  *   [0x0A][servo][deg] SET_MAX set the hard upper limit (deg) for one servo
  *   Servo index order on the wire: 0=X, 1=Z, 2=Y
@@ -129,7 +131,6 @@ static const uint16_t MOVE_STEP_MS      = 20;  // interpolation tick, default
 static const uint16_t MOVE_STEP_MS_MIN  = 5;   // WORD_HUMAN clamp floor
 static const uint16_t MOVE_STEP_MS_MAX  = 200; // WORD_HUMAN clamp ceiling
 static const uint16_t REST_TIMEOUT_MS   = 1500;
-static const uint16_t Z_SETTLE_MS       = 100;  // let servos arrive around a tap/lift
 static const uint8_t  AXIS_Z            = 1;    // wire order: X, Z, Y
 
 // BLE UART. HM-10-class modules default to 9600 baud; the app writes packets
@@ -186,6 +187,7 @@ enum PacketType : uint8_t {
   PKT_MOVE = 0x08,
   PKT_SET_MIN = 0x09,
   PKT_SET_MAX = 0x0A,
+  PKT_CONFIG = 0x0C,
 };
 
 enum NotifyType : uint8_t {
@@ -205,7 +207,10 @@ Servo servos[SERVO_COUNT];
 uint8_t currentPose[SERVO_COUNT];
 // millis() when a word ended hovering (not parked); 0 = not hovering.
 unsigned long hoverSince = 0;
-static const unsigned long HOVER_TIMEOUT_MS = 3000;
+// App-tunable through CONFIG; these are the power-on defaults.
+unsigned long hoverTimeoutMs = 3000;
+uint16_t zSettleMs = 100;   // let servos arrive around a tap/lift
+uint8_t easePercent = 100;  // 0 = constant speed, 100 = full S-curve
 uint8_t cellPoses[CELL_COUNT][SERVO_COUNT];  // one 3-angle pose per cell
 uint8_t restPose[SERVO_COUNT];
 uint8_t servoMin[SERVO_COUNT];
@@ -268,14 +273,19 @@ uint8_t easeRamp255(uint16_t t, uint16_t maxDelta) {
   if (t >= maxDelta) return 255;
   float x = (float)t / (float)maxDelta;            // 0..1
   float s = sinf((float)M_PI * 0.5f * x);          // 0..1, first quarter wave
-  return (uint8_t)roundf(s * s * 255.0f);          // sin^2 == 0.5-0.5cos(pi x)
+  float k = easePercent / 100.0f;                  // blend linear -> S-curve
+  return (uint8_t)roundf((x + (s * s - x) * k) * 255.0f);
 }
 
 // Move every axis from currentPose to pose[] over maxDelta ticks, eased on a
 // cosine S-curve so no move slams at either end. Integer per-axis stepping off
 // a fixed-point ramp; the dominant axis still spans 1 deg/tick of travel, the
 // others are proportionally spread so they land on the final tick together.
-void moveToAbsolute(const uint8_t* pose) {
+void moveToAbsolute(const uint8_t* requested) {
+  // Clamp up front so an axis never counts through unreachable degrees.
+  uint8_t pose[SERVO_COUNT];
+  for (uint8_t i = 0; i < SERVO_COUNT; i++)
+    pose[i] = constrain(requested[i], servoMin[i], servoMax[i]);
   uint8_t start[SERVO_COUNT];
   uint8_t maxDelta = 0;
   for (uint8_t i = 0; i < SERVO_COUNT; i++) {
@@ -414,9 +424,9 @@ void moveXY(const uint8_t* pose) {
 // travelling when the stylus touches.
 void moveZ(uint8_t z) {
   uint8_t target[SERVO_COUNT] = { currentPose[0], z, currentPose[2] };
-  delay(Z_SETTLE_MS);
+  delay(zSettleMs);
   moveToAbsolute(target);
-  delay(Z_SETTLE_MS);
+  delay(zSettleMs);
   discardIncoming();
 }
 
@@ -500,6 +510,7 @@ uint8_t expectedPacketLen() {
       return (uint8_t)(2 + SERVO_COUNT);
     case PKT_SET_MIN:
     case PKT_SET_MAX: return 3;
+    case PKT_CONFIG: return 5;
     case PKT_WORD_HUMAN:
       if (bufLen < 2) return 0;
       // opcode + 4-byte header (L, stepMs, park, unused) + 3 bytes/pose.
@@ -544,7 +555,7 @@ void handleByte(uint8_t b) {
   }
 
   // Any new command ends the hover wait.
-  hoverSince = 0;
+  if (type != PKT_CONFIG) hoverSince = 0;
 
   // Reject malformed payloads outright rather than acting on garbage.
   if (type == PKT_SAVE) {
@@ -573,6 +584,12 @@ void handleByte(uint8_t b) {
       break;
     }
     case PKT_POSE: notifyPose(); break;
+    case PKT_CONFIG:
+      easePercent = min(buf[1], (uint8_t)100);
+      moveStepMs = clampMoveStepMs(buf[2]);
+      zSettleMs = (uint16_t)buf[3] * 10;
+      hoverTimeoutMs = (unsigned long)max(buf[4], (uint8_t)1) * 1000UL;
+      break;
     case PKT_GOTO: goToCell(buf[1]); notifyDone(); break;
     case PKT_MOVE: {
       uint8_t pose[SERVO_COUNT];
@@ -679,7 +696,7 @@ void loop() {
   pollRestButton();
   while (Serial.available()) handleByte((uint8_t)Serial.read());
   // Next word never came (app closed, BLE dropped, playback stopped): park.
-  if (hoverSince && !bufLen && millis() - hoverSince > HOVER_TIMEOUT_MS) {
+  if (hoverSince && !bufLen && millis() - hoverSince > hoverTimeoutMs) {
     hoverSince = 0;
     goToRest();
   }
