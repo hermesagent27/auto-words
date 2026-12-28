@@ -8,12 +8,14 @@ type SettingsBody = {
     suggestion?: string;
     armSpeedPercent?: number;
     tune?: Record<string, number>;
+    twoHanded?: boolean;
+    manualSlots?: number[];
   };
 };
 
 /**
  * Persist app settings to data/settings.json in the GitHub repo.
- * Body: { settings: { suggestion, armSpeedPercent, tune } }
+ * Body: { settings: { suggestion, armSpeedPercent, tune, twoHanded, manualSlots } }
  */
 export default defineEventHandler(async (event) => {
   const input = (await readBody<SettingsBody>(event))?.settings;
@@ -24,6 +26,10 @@ export default defineEventHandler(async (event) => {
     suggestion: input.suggestion === "longest" ? "longest" : "score",
     armSpeedPercent: Number.isFinite(input.armSpeedPercent) ? input.armSpeedPercent : undefined,
     tune: Object.fromEntries(Object.entries(input.tune).filter(([, v]) => Number.isFinite(v))),
+    twoHanded: input.twoHanded === true,
+    manualSlots: Array.isArray(input.manualSlots)
+      ? input.manualSlots.filter(n => Number.isInteger(n) && n >= 1 && n <= 10)
+      : undefined,
   };
 
   const config = useRuntimeConfig();
