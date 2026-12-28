@@ -7,6 +7,7 @@ type SettingsBody = {
   settings?: {
     suggestion?: string;
     armSpeedPercent?: number;
+    zSpeedPercent?: number;
     tune?: Record<string, number>;
     twoHanded?: boolean;
     manualSlots?: number[];
@@ -15,7 +16,7 @@ type SettingsBody = {
 
 /**
  * Persist app settings to data/settings.json in the GitHub repo.
- * Body: { settings: { suggestion, armSpeedPercent, tune, twoHanded, manualSlots } }
+ * Body: { settings: { suggestion, armSpeedPercent, zSpeedPercent, tune, twoHanded, manualSlots } }
  */
 export default defineEventHandler(async (event) => {
   const input = (await readBody<SettingsBody>(event))?.settings;
@@ -25,6 +26,7 @@ export default defineEventHandler(async (event) => {
   const settings = {
     suggestion: input.suggestion === "longest" ? "longest" : "score",
     armSpeedPercent: Number.isFinite(input.armSpeedPercent) ? input.armSpeedPercent : undefined,
+    zSpeedPercent: Number.isFinite(input.zSpeedPercent) ? input.zSpeedPercent : undefined,
     tune: Object.fromEntries(Object.entries(input.tune).filter(([, v]) => Number.isFinite(v))),
     twoHanded: input.twoHanded === true,
     manualSlots: Array.isArray(input.manualSlots)

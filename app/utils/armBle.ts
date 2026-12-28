@@ -6,13 +6,14 @@
  * read/write/notify characteristic carrying our packet protocol.
  *
  * Packet bytes (one packet per write, app -> arm):
- *   [0x0B][L][step][park][0][x,y,z x L]  WORD_HUMAN
+ *   [0x0B][L][step][park][zStep][x,y,z x L]  WORD_HUMAN
  *                                          play: L ABSOLUTE XYZ poses (one per
  *                                          cell visit, already direction-corrected
- *                                          by the app), played in order with steady
- *                                          straight coordinated moves at step ms per
- *                                          degree on the dominant axis, then park at
- *                                          rest if park is 1, else only lift Z.
+ *                                          by the app), played in order at step ms
+ *                                          per degree on X/Y and zStep ms per
+ *                                          degree on Z (0 = Z follows the X/Y
+ *                                          rate), then park at rest if park is 1,
+ *                                          else only lift Z.
  *   [0x02]             REST   move to rest pose
  *   [0x03][servo][delta] JOG   jog one servo, delta is int8 degrees
  *   [0x04]             POSE   request the current servo pose report
@@ -22,7 +23,11 @@
  *   [0x07]             LIST   request all 16 saved poses plus the rest spot (slot 16),
  *                             then per-axis limits and current rest-lock state
  *   [0x08][x][z][y]    MOVE   move to these angles and stay there
- *   [0x0C][ease][step][settle][hover] CONFIG motion tuning (not persisted on the arm)
+ *   [0x0C][ease][step][settle][hover][zStep][zEase] CONFIG motion tuning:
+ *                                          X/Y ease %, X/Y rest+jog ms per degree,
+ *                                          Z settle in 10 ms units, hover timeout s,
+ *                                          Z rest+jog ms per degree, Z ease %
+ *                                          (not persisted on the arm)
  *   [0x09][servo][deg] SET_MIN set the hard lower limit (deg) for one servo
  *   [0x0A][servo][deg] SET_MAX set the hard upper limit (deg) for one servo
  *   Servo index order: 0=X, 1=Z, 2=Y (the gantry axes; the miniArm joints are gone).
@@ -66,8 +71,8 @@ export const NOTIFY = {
   LIMITS: 0x08,
 } as const;
 
-// Interpolation step-delay bounds the firmware honors on WORD_HUMAN. Kept in
-// sync with clampMoveStepMs() in auto_words_arm.ino.
+// Interpolation step-delay bounds the firmware honors on WORD_HUMAN and the
+// CONFIG rate bytes. Kept in sync with clampMoveStepMs() in auto_words_arm.ino.
 export const ARM_STEP_MS_FIRMWARE_MIN = 5;
 export const ARM_STEP_MS_FIRMWARE_MAX = 200;
 
@@ -75,7 +80,7 @@ export const SERVO_COUNT = 3; // gantry: X (ch1/D7), Z (ch3/D5), Y (ch5/D3)
 export const CELL_COUNT = 16;
 export const REST_SLOT = CELL_COUNT;
 // Firmware RX buffer is 128 bytes and WORD_HUMAN uses:
-// [opcode][L][step][park][0][x,y,z x L] -> 5 + 3L bytes.
+// [opcode][L][step][park][zStep][x,y,z x L] -> 5 + 3L bytes.
 export const WORD_HUMAN_FIRMWARE_MAX_POSES = 40;
 
 export type ArmStatus = "unsupported" | "disconnected" | "connecting" | "connected";
@@ -251,30 +256,47 @@ export function createArmBle(callbacks: ArmBleCallbacks = {}) {
   const send = {
     // Core play: poses is L absolute [x,y,z] triples (each already
     // direction-corrected by the caller); the firmware plays them in order at
-    // stepMs per degree on the dominant axis, then parks at rest if park is
-    // set, otherwise lifts Z and waits for the next word.
-    wordHuman: (stepMs: number, park: boolean, poses: number[]) => {
+    // stepMs per degree on X/Y and zStepMs per degree on Z, then parks at rest
+    // if park is set, otherwise lifts Z and waits for the next word.
+    wordHuman: (stepMs: number, zStepMs: number, park: boolean, poses: number[]) => {
       const poseCount = Math.floor(poses.length / SERVO_COUNT);
       if (poseCount > WORD_HUMAN_FIRMWARE_MAX_POSES) {
         throw new Error(
           `Word path too long for firmware packet (${poseCount} poses > ${WORD_HUMAN_FIRMWARE_MAX_POSES})`,
         );
       }
+      const clampStep = (ms: number) =>
+        Math.max(ARM_STEP_MS_FIRMWARE_MIN, Math.min(ARM_STEP_MS_FIRMWARE_MAX, Math.round(ms))) & 0xFF;
       const poseBytes = poses
         .slice(0, poseCount * SERVO_COUNT)
         .map(deg => Math.max(0, Math.min(180, Math.round(deg))));
       return write([
         PACKET.WORD_HUMAN,
         poseCount,
-        Math.max(ARM_STEP_MS_FIRMWARE_MIN, Math.min(ARM_STEP_MS_FIRMWARE_MAX, Math.round(stepMs))) & 0xFF,
+        clampStep(stepMs),
         park ? 1 : 0,
-        0, // unused
+        clampStep(zStepMs),
         ...poseBytes,
       ]);
     },
     rest: () => write([PACKET.REST]),
-    config: (easePercent: number, stepMs: number, zSettleMs: number, hoverTimeoutS: number) =>
-      write([PACKET.CONFIG, easePercent, stepMs, Math.round(zSettleMs / 10), hoverTimeoutS]),
+    config: (
+      easePercent: number,
+      stepMs: number,
+      zSettleMs: number,
+      hoverTimeoutS: number,
+      zStepMs: number,
+      zEasePercent: number,
+    ) =>
+      write([
+        PACKET.CONFIG,
+        easePercent,
+        stepMs,
+        Math.round(zSettleMs / 10),
+        hoverTimeoutS,
+        zStepMs,
+        zEasePercent,
+      ]),
     jog: (servo: number, delta: number, quiet = false) => write([PACKET.JOG, servo, delta & 0xFF], quiet),
     readPose: (quiet = false) => write([PACKET.POSE], quiet),
     goToPose: (cell: number) => write([PACKET.GOTO, cell]),

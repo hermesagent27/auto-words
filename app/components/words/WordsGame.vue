@@ -50,17 +50,20 @@ let scanContext: CanvasRenderingContext2D | null = null;
 // Arm BLE state. The arm is the playback: instead of drawing/speaking each
 // word, we send its cell sequence to the arm and wait for a "done" notify.
 
-// Arm play speed. The Settings slider is 0..100% "motor speed"; internally
-// that maps onto the per-word interpolation step delay the firmware honors:
+// Arm play speed. Two Settings sliders (0..100% "motor speed"): X/Y for the
+// gantry plane, Z for the stylus up/down; internally each maps onto the
+// per-word interpolation step delay the firmware honors:
 // 100% = the "Speed 100%" tuning value, 0% =
 // the "Speed 0%" tuning value. A word in flight keeps its own rate.
 // Everything adjustable from Settings. Saved to GitHub (data/settings.json),
 // with the settings cookie as this device's fallback copy.
 const TUNING = [
-  { group: "Arm motion", key: "easePct", label: "Easing % (0 = off)", desc: "How gently moves start and stop. 0 is one constant speed.", def: 100, min: 0, max: 100, step: 5, firmware: "0–100%" },
+  { group: "Arm motion", key: "easePct", label: "Easing % (0 = off)", desc: "How gently X/Y moves start and stop. 0 is one constant speed.", def: 100, min: 0, max: 100, step: 5, firmware: "0–100%" },
+  { group: "Arm motion", key: "zEasePct", label: "Z easing % (0 = off)", desc: "How gently the stylus (Z) axis starts and stops. 0 is one constant speed.", def: 100, min: 0, max: 100, step: 5, firmware: "0–100%" },
   { group: "Arm motion", key: "slowStepMs", label: "Speed 0% (ms/°)", desc: "Delay per degree with Arm speed at 0%. Higher is slower.", def: 60, min: 5, max: 200, step: 1, firmware: "5–200 ms/°" },
   { group: "Arm motion", key: "fastStepMs", label: "Speed 100% (ms/°)", desc: "Delay per degree with Arm speed at 100%. Lower is faster.", def: 10, min: 5, max: 200, step: 1, firmware: "5–200 ms/°" },
-  { group: "Arm motion", key: "parkStepMs", label: "Rest/jog speed (ms/°)", desc: "Delay per degree for resting, jogging and Go to. Higher is slower.", def: 20, min: 5, max: 200, step: 1, firmware: "5–200 ms/°" },
+  { group: "Arm motion", key: "parkStepMs", label: "Rest/jog speed (ms/°)", desc: "Delay per degree for X/Y while resting, jogging and Go to. Higher is slower.", def: 20, min: 5, max: 200, step: 1, firmware: "5–200 ms/°" },
+  { group: "Arm motion", key: "zParkStepMs", label: "Z rest/jog speed (ms/°)", desc: "Delay per degree for the stylus (Z) axis while resting, jogging and Go to. Higher is slower.", def: 20, min: 5, max: 200, step: 1, firmware: "5–200 ms/°" },
   { group: "Arm motion", key: "zSettleMs", label: "Z settle (ms)", desc: "Pause before and after the stylus moves up or down.", def: 100, min: 0, max: 2550, step: 10, firmware: "0–2550 ms" },
   { group: "Arm motion", key: "hoverS", label: "Idle auto-park (s)", desc: "How long the arm waits over the board for a next word before resting.", def: 3, min: 1, max: 60, step: 1, firmware: "1–255 s" },
   { group: "Words", key: "wordsPerSet", label: "Words per set", desc: "Most words played from one board.", def: 4, min: 1, max: 10, step: 1 },
@@ -90,6 +93,9 @@ function stepMsToSpeedPercent(stepMs: number): number {
   return Math.round(100 * (stepMs - tune.slowStepMs) / (tune.fastStepMs - tune.slowStepMs));
 }
 const armSpeedPercent = ref(ARM_SPEED_DEFAULT_PERCENT);
+// Z (stylus) play speed, same 0..100% scale as X/Y. Defaults match so a
+// board plays exactly like before until the Z slider is touched.
+const zSpeedPercent = ref(ARM_SPEED_DEFAULT_PERCENT);
 
 // Approach degrees: exact servo angles per cell, used instead of the saved
 // pose's X (arriving from left/right) or Y (from top/bottom). null = use the
@@ -114,11 +120,12 @@ const armError = ref<string | null>(null);
 const armRestLocked = ref(false);
 
 /**
- * One queued arm word to play: absolute XYZ poses at a steady stepMs per
- * degree. Words run back-to-back; the app sends REST after the last.
+ * One queued arm word to play: absolute XYZ poses. X/Y run at stepMs per
+ * degree, Z taps/lifts at zStepMs. Words run back-to-back; the app sends
+ * REST after the last.
  */
 type ArmQueueItem
-  = | { kind: "word"; stepMs: number; poses: number[] }
+  = | { kind: "word"; stepMs: number; zStepMs: number; poses: number[] }
     | { kind: "turn"; word: string };
 
 // Two-handed mode: the arm plays some words of a set and you play the rest.
@@ -297,7 +304,7 @@ async function armSendNext(): Promise<void> {
   try {
     await sendArmConfig();
     statusLine.value = "Arm is playing…";
-    await arm.send.wordHuman(next.stepMs, false, next.poses);
+    await arm.send.wordHuman(next.stepMs, next.zStepMs, false, next.poses);
     if (armDoneTimeout !== null)
       clearTimeout(armDoneTimeout);
     const timeoutMs = estimateWordTimeoutMs(next);
@@ -648,11 +655,17 @@ function estimateWordTimeoutMs(item: Extract<ArmQueueItem, { kind: "word" }>): n
     [0, 1, 2].map(s => clampServoDeg(item.poses[i * SERVO_COUNT + s] ?? rest[s]!)));
   const first = path[0]!;
   const last = path.at(-1)!;
-  // Hover over the first cell, tap, draw, lift, return to rest.
+  // Hover over the first cell, tap, draw, lift, return to rest. X/Y and Z run
+  // at independent rates, so each stop costs the slower of its two groups.
   const stops = [rest, [first[0]!, rest[1]!, first[2]!], ...path, [last[0]!, rest[1]!, last[2]!], rest];
   let totalMs = 0;
-  for (let i = 1; i < stops.length; i++)
-    totalMs += Math.max(...[0, 1, 2].map(s => Math.abs(stops[i]![s]! - stops[i - 1]![s]!))) * item.stepMs;
+  for (let i = 1; i < stops.length; i++) {
+    const prev = stops[i - 1]!;
+    const curr = stops[i]!;
+    const xyMs = Math.max(Math.abs(curr[0]! - prev[0]!), Math.abs(curr[2]! - prev[2]!)) * item.stepMs;
+    const zMs = Math.abs(curr[1]! - prev[1]!) * item.zStepMs;
+    totalMs += Math.max(xyMs, zMs);
+  }
   const predicted = Math.round(totalMs * 1.6 + tune.zSettleMs * 4) + tune.doneMarginS * 1000;
   return Math.max(tune.doneMinS * 1000, Math.min(tune.doneMaxS * 1000, predicted));
 }
@@ -667,9 +680,10 @@ function sendWordsToArm() {
   armError.value = null;
   stopPlayback();
 
-  // Core mode: each suggested word is one PLAY item at the current speed.
+  // Core mode: each suggested word is one PLAY item at the current speeds.
   // Words run back-to-back; the arm parks after the whole set.
   const stepMs = speedPercentToStepMs(armSpeedPercent.value);
+  const zStepMs = speedPercentToStepMs(zSpeedPercent.value);
 
   const items: ArmQueueItem[] = [];
   let from: number | null = null;
@@ -687,7 +701,7 @@ function sendWordsToArm() {
       stopPlayback();
       return;
     }
-    items.push({ kind: "word", stepMs, poses });
+    items.push({ kind: "word", stepMs, zStepMs, poses });
     from = cells.at(-1) ?? from;
   }
 
@@ -773,6 +787,9 @@ type PersistedSettings = {
   suggestion: SuggestionMode;
   camera: boolean;
   armSpeedPercent?: number;
+  // Z-axis play speed on the same 0..100 scale. Absent on older saves: Z then
+  // defaults to match X/Y, i.e. pre-split behavior.
+  zSpeedPercent?: number;
   tune?: Partial<Record<TuneKey, number>>;
   // Legacy (v0.5.x): the raw ms/deg slider value. Migrated to a percent on
   // read, then dropped on the next persist.
@@ -809,6 +826,9 @@ function readSettingsCookie(): PersistedSettings | null {
       armSpeedPercent: Number.isFinite(Number(parsed.armSpeedPercent))
         ? Math.min(100, Math.max(0, Math.round(Number(parsed.armSpeedPercent))))
         : undefined,
+      zSpeedPercent: Number.isFinite(Number(parsed.zSpeedPercent))
+        ? Math.min(100, Math.max(0, Math.round(Number(parsed.zSpeedPercent))))
+        : undefined,
       armMoveStepMs: Number.isFinite(Number(parsed.armMoveStepMs)) ? Math.round(Number(parsed.armMoveStepMs)) : undefined,
     };
   }
@@ -822,6 +842,7 @@ function persistSettings() {
     suggestion: suggestionMode.value,
     camera: cameraWanted.value,
     armSpeedPercent: armSpeedPercent.value,
+    zSpeedPercent: zSpeedPercent.value,
     tune: { ...tune },
     twoHanded: twoHanded.value,
     manualSlots: [...manualSlots.value],
@@ -878,7 +899,7 @@ async function saveSettings() {
   try {
     while (settingsDirty) {
       settingsDirty = false;
-      const settings = { suggestion: suggestionMode.value, armSpeedPercent: armSpeedPercent.value, tune: { ...tune }, twoHanded: twoHanded.value, manualSlots: manualSlots.value };
+      const settings = { suggestion: suggestionMode.value, armSpeedPercent: armSpeedPercent.value, zSpeedPercent: zSpeedPercent.value, tune: { ...tune }, twoHanded: twoHanded.value, manualSlots: manualSlots.value };
       const res = await $fetch<{ saved: boolean; message?: string }>("/api/settings", { method: "POST", body: { settings } });
       if (!res.saved)
         throw new Error(res.message ?? "Settings were not saved");
@@ -906,6 +927,8 @@ async function loadSettings() {
     }
     if (!settingsTouched.has("armSpeed") && remote.armSpeedPercent !== undefined)
       armSpeedPercent.value = clamp(Math.round(remote.armSpeedPercent), 0, 100);
+    if (!settingsTouched.has("zSpeed") && remote.zSpeedPercent !== undefined)
+      zSpeedPercent.value = clamp(Math.round(remote.zSpeedPercent), 0, 100);
     if (!settingsTouched.has("suggestion") && remote.suggestion && remote.suggestion !== suggestionMode.value)
       applySuggestionMode(remote.suggestion, false);
     if (!settingsTouched.has("twoHanded") && remote.twoHanded !== undefined)
@@ -942,7 +965,7 @@ function sendArmConfig() {
   const hoverS = twoHanded.value
     ? Math.min(255, Math.max(tune.hoverS, tune.manualTurnS * manualSlots.value.length + 5))
     : tune.hoverS;
-  return arm.send.config(tune.easePct, tune.parkStepMs, tune.zSettleMs, hoverS);
+  return arm.send.config(tune.easePct, tune.parkStepMs, tune.zSettleMs, hoverS, tune.zParkStepMs, tune.zEasePct);
 }
 
 function applyTune(key: TuneKey, raw: string) {
@@ -967,13 +990,20 @@ function resetTune() {
     applyTune(t.key, "");
 }
 
-// Arm play-speed slider (0..100%). Every change persists so the next word
+// Arm play-speed sliders (0..100%). Every change persists so the next word
 // queue goes out at this rate; the in-flight word (if any) keeps its own
-// speed since the firmware snapshots it per packet.
+// speeds since the firmware snapshots them per packet.
 function applyArmSpeedPercent(value: number) {
   armSpeedPercent.value = Math.min(100, Math.max(0, Math.round(value)));
   persistSettings();
   scheduleSettingsSave("armSpeed");
+}
+
+// Z-axis twin of applyArmSpeedPercent (stylus up/down rate during word play).
+function applyZSpeedPercent(value: number) {
+  zSpeedPercent.value = Math.min(100, Math.max(0, Math.round(value)));
+  persistSettings();
+  scheduleSettingsSave("zSpeed");
 }
 
 function toggleTwoHanded(on: boolean) {
@@ -1575,6 +1605,9 @@ onMounted(async () => {
   else {
     armSpeedPercent.value = ARM_SPEED_DEFAULT_PERCENT;
   }
+  // Z speed: older cookies have no key, so it starts matched to the X/Y rate
+  // (pre-split behavior) until the slider is moved once.
+  zSpeedPercent.value = saved?.zSpeedPercent ?? armSpeedPercent.value;
   void loadApproachDeg();
   void loadSettings();
   if (!cameraWanted.value) {
@@ -1811,9 +1844,10 @@ const calibrateLabel = computed(() =>
               <Icon :name="openHelp === 'speed' ? 'tabler:chevron-up' : 'tabler:chevron-down'" />
             </button>
             <p v-if="openHelp === 'speed'" class="mt-0.5 text-xs text-base-content/70">
-              How fast the arm moves while playing words. Changes apply to the next set sent. The arm's hard limit is 5 ms/° (fastest) to 200 ms/° (slowest).
+              How fast the arm moves while playing words: X/Y is the gantry plane, Z is the stylus up/down. Changes apply to the next set sent. The arm's hard limit is 5 ms/° (fastest) to 200 ms/° (slowest).
             </p>
             <div class="mt-1 flex items-center gap-2">
+              <span class="w-8 shrink-0 text-xs font-semibold">X/Y</span>
               <input
                 type="range"
                 class="range range-sm range-primary min-w-0 flex-1"
@@ -1821,10 +1855,24 @@ const calibrateLabel = computed(() =>
                 max="100"
                 step="1"
                 :value="armSpeedPercent"
-                aria-label="Arm move speed"
+                aria-label="Arm X/Y move speed"
                 @input="applyArmSpeedPercent(Number(($event.target as HTMLInputElement).value))"
               >
               <span class="w-12 shrink-0 text-right font-mono text-xs">{{ armSpeedPercent }}%</span>
+            </div>
+            <div class="mt-1 flex items-center gap-2">
+              <span class="w-8 shrink-0 text-xs font-semibold">Z</span>
+              <input
+                type="range"
+                class="range range-sm range-primary min-w-0 flex-1"
+                min="0"
+                max="100"
+                step="1"
+                :value="zSpeedPercent"
+                aria-label="Arm Z move speed"
+                @input="applyZSpeedPercent(Number(($event.target as HTMLInputElement).value))"
+              >
+              <span class="w-12 shrink-0 text-right font-mono text-xs">{{ zSpeedPercent }}%</span>
             </div>
             <div class="divider my-2" />
             <div class="flex items-center justify-between">

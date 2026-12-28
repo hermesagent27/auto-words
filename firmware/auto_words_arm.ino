@@ -60,15 +60,17 @@
  *                              three-angle rest pose
  *   [0x07]             LIST   report all 16 saved poses plus the rest pose,
  *                              all per-axis limits, and current rest-lock state
- *   [0x0B][L][step][park][0][x,y,z x L] WORD_HUMAN play a word path:
+ *   [0x0B][L][step][park][zStep][x,y,z x L] WORD_HUMAN play a word path:
  *                              L ABSOLUTE poses (one per cell visit), played in
- *                              order with steady straight coordinated moves at
- *                              step ms per degree on the dominant axis. Then
- *                              park at rest if park != 0, otherwise just lift Z
- *                              and wait for the next word.
+ *                              order at step ms per degree on X/Y and zStep ms
+ *                              per degree on Z (0 = Z follows the X/Y rate).
+ *                              Then park at rest if park != 0, otherwise just
+ *                              lift Z and wait for the next word.
  *   [0x08][x][z][y]    MOVE   move to these angles and stay there (app Go to)
- *   [0x0C][ease][step][settle][hover] CONFIG ease 0..100 %, rest/jog ms per
- *                              degree, Z settle in 10 ms units, hover timeout s
+ *   [0x0C][ease][step][settle][hover][zStep][zEase] CONFIG ease 0..100 % for
+ *                              X/Y, rest/jog ms per degree for X/Y, Z settle
+ *                              in 10 ms units, hover timeout s, rest/jog ms
+ *                              per degree for Z, Z ease 0..100 %
  *   [0x09][servo][deg] SET_MIN set the hard lower limit (deg) for one servo
  *   [0x0A][servo][deg] SET_MAX set the hard upper limit (deg) for one servo
  *   Servo index order on the wire: 0=X, 1=Z, 2=Y
@@ -173,9 +175,11 @@ static const uint16_t EEPROM_LIMIT_MAGIC_ADDR = EEPROM_LIMIT_BASE + 2 * SERVO_CO
 
 // ---------------------------------------------------------------------------
 
-// Active interpolation tick: MOVE_STEP_MS unless the current WORD_TIMED play
-// overrode it. Setup/jog/rest moves always use the default.
+// Active interpolation ticks: MOVE_STEP_MS unless a CONFIG or the current
+// WORD_HUMAN play overrode them. X and Y share moveStepMs; Z runs its own
+// rate on zMoveStepMs so stylus taps can tune separately from the swipe.
 uint16_t moveStepMs = MOVE_STEP_MS;
+uint16_t zMoveStepMs = MOVE_STEP_MS;
 
 enum PacketType : uint8_t {
   PKT_REST = 0x02,
@@ -211,7 +215,8 @@ unsigned long hoverSince = 0;
 // App-tunable through CONFIG; these are the power-on defaults.
 unsigned long hoverTimeoutMs = 3000;
 uint16_t zSettleMs = 100;   // let servos arrive around a tap/lift
-uint8_t easePercent = 100;  // 0 = constant speed, 100 = full S-curve
+uint8_t easePercent = 100;   // X/Y: 0 = constant speed, 100 = full S-curve
+uint8_t zEasePercent = 100;  // Z: same blend, tuned separately
 uint8_t cellPoses[CELL_COUNT][SERVO_COUNT];  // one 3-angle pose per cell
 uint8_t restPose[SERVO_COUNT];
 uint8_t servoMin[SERVO_COUNT];
@@ -251,52 +256,72 @@ extern uint8_t bufLen;
 void discardIncoming();
 
 // ---------------------------------------------------------------------------
-// CORE MOTION. One idea: coordinated straight moves between poses at a steady
-// rate. No easing curve, no bow, no kick, no jitter. Every axis starts and
-// ends together (constant angular velocity), so the stylus tracks a straight
-// line in joint space. moveStepMs is the ms-per-tick rate; one tick = 1
-// degree on the dominant axis.
+// CORE MOTION. Straight moves between poses, each eased by a cosine S-curve
+// blend. X and Y share one rate and curve (moveStepMs / easePercent); Z runs
+// its own (zMoveStepMs / zEasePercent) so stylus taps and lifts tune
+// separately from the swipe. One tick = 1 degree of travel on the axis group
+// being stepped; the groups start together and land on their own schedules.
 
 // Same degree -> pulse mapping Servo.write() uses, so saved poses don't shift.
 uint16_t degToUs(uint8_t deg) {
   return map(deg, 0, 180, MIN_PULSE_WIDTH, MAX_PULSE_WIDTH);
 }
 
-// Progress of a move, 0.0..1.0, blended linear -> cosine S-curve by easePercent.
-float easeRamp(uint16_t t, uint16_t maxDelta) {
+// Progress of a move, 0.0..1.0, blended linear -> cosine S-curve by percent
+// (0 = constant speed, 100 = full S-curve).
+float easeRamp(uint16_t t, uint16_t maxDelta, uint8_t percent) {
   if (t >= maxDelta) return 1.0f;
   float x = (float)t / (float)maxDelta;
   float s = sinf((float)M_PI * 0.5f * x);
-  float k = easePercent / 100.0f;
+  float k = percent / 100.0f;
   return x + (s * s - x) * k;
 }
 
-// Move every axis from currentPose to requested[] so they all start and land
-// on the same tick. Interpolates in microseconds (~0.1 deg), so a short axis
-// glides alongside a long one instead of waiting between whole-degree steps.
+// Move the axes from currentPose toward requested[]. Interpolates in
+// microseconds (~0.1 deg) so a short axis glides alongside a long one instead
+// of waiting between whole-degree steps. X/Y step when moveStepMs comes due,
+// Z when zMoveStepMs does, so a mixed move lets each group land on its own
+// schedule instead of pinning Z to the X/Y timeline (or vice versa).
 void moveToAbsolute(const uint8_t* requested) {
   uint8_t pose[SERVO_COUNT];
   int16_t startUs[SERVO_COUNT], endUs[SERVO_COUNT];
-  uint8_t maxDelta = 0;
+  uint8_t ticksXY = 0, ticksZ = 0;
   for (uint8_t i = 0; i < SERVO_COUNT; i++) {
     pose[i] = constrain(requested[i], servoMin[i], servoMax[i]);
     startUs[i] = degToUs(currentPose[i]);
     endUs[i] = degToUs(pose[i]);
     uint8_t d = (uint8_t)abs((int16_t)pose[i] - (int16_t)currentPose[i]);
-    if (d > maxDelta) maxDelta = d;
+    if (i == AXIS_Z) ticksZ = d;
+    else if (d > ticksXY) ticksXY = d;
   }
-  if (!maxDelta) return;
+  if (!ticksXY && !ticksZ) return;
 
-  // One tick per degree of the longest axis, same duration as before.
-  for (uint8_t t = 1; t <= maxDelta; t++) {
-    float p = easeRamp(t, maxDelta);
-    for (uint8_t i = 0; i < SERVO_COUNT; i++) {
-      if (startUs[i] == endUs[i]) continue;
-      int16_t us = startUs[i] + (int16_t)lroundf((endUs[i] - startUs[i]) * p);
-      servos[i].writeMicroseconds(constrain(us, (int16_t)degToUs(servoMin[i]),
-                                                (int16_t)degToUs(servoMax[i])));
+  // 1 ms wall clock: each group draws its next eased tick when its own period
+  // comes due. easeRamp returns exactly 1.0 on a group's final tick, so every
+  // axis lands exactly on its clamped target.
+  uint8_t tickXY = 0, tickZ = 0;
+  uint32_t elapsed = 0;
+  while (tickXY < ticksXY || tickZ < ticksZ) {
+    delay(1);
+    elapsed++;
+    if (tickXY < ticksXY && elapsed >= (uint32_t)(tickXY + 1) * moveStepMs) {
+      tickXY++;
+      float p = easeRamp(tickXY, ticksXY, easePercent);
+      for (uint8_t i = 0; i < SERVO_COUNT; i++) {
+        if (i == AXIS_Z || startUs[i] == endUs[i]) continue;
+        int16_t us = startUs[i] + (int16_t)lroundf((endUs[i] - startUs[i]) * p);
+        servos[i].writeMicroseconds(constrain(us, (int16_t)degToUs(servoMin[i]),
+                                                  (int16_t)degToUs(servoMax[i])));
+      }
     }
-    delay(moveStepMs);
+    if (tickZ < ticksZ && elapsed >= (uint32_t)(tickZ + 1) * zMoveStepMs) {
+      tickZ++;
+      float p = easeRamp(tickZ, ticksZ, zEasePercent);
+      int16_t us = startUs[AXIS_Z]
+        + (int16_t)lroundf((endUs[AXIS_Z] - startUs[AXIS_Z]) * p);
+      servos[AXIS_Z].writeMicroseconds(constrain(us, (int16_t)degToUs(servoMin[AXIS_Z]),
+                                                     (int16_t)degToUs(servoMax[AXIS_Z])));
+    }
     discardIncoming();
   }
   for (uint8_t i = 0; i < SERVO_COUNT; i++) currentPose[i] = pose[i];
@@ -440,33 +465,39 @@ void goToCell(uint8_t cell) {
 }
 
 // playWordHuman: WORD_HUMAN. The app sends L absolute XYZ poses (one per
-// cell visit). Pen up, hover over the first cell, tap down, draw through the
-// remaining cells (Z follows each cell's saved value), lift, and park at rest
-// only if this is the last word of the set.
+// cell visit) plus per-group rates (stepMs on X/Y, zStepMs on Z; 0 keeps Z
+// matched to X/Y). Pen up, hover over the first cell, tap down, draw through
+// the remaining cells (Z follows each cell's saved value), lift, and park at
+// rest only if this is the last word of the set.
 void playWordHuman(const uint8_t* poses, uint8_t count, uint16_t stepMs,
-                   bool park) {
+                   uint16_t zStepMs, bool park) {
   uint16_t savedStepMs = moveStepMs;
+  uint16_t savedZStepMs = zMoveStepMs;
   moveStepMs = clampMoveStepMs(stepMs);
-  if (!count) { moveStepMs = savedStepMs; notifyDone(); return; }
-  for (uint8_t i = 0; i < count; i++) {
-    if (restLocked) { goToRest(); moveStepMs = savedStepMs; notifyDone(); return; }
+  zMoveStepMs = zStepMs ? clampMoveStepMs(zStepMs) : moveStepMs; // 0 = follow X/Y
+  for (uint8_t i = 0; i < count && !restLocked; i++) {
     const uint8_t* pose = poses + (uint16_t)i * SERVO_COUNT;
     if (i == 0) hoverAndTap(pose);
     else moveToAbsolute(pose);
   }
-  if (park) {
-    goToRest();
-  } else {
-    moveZ(restPose[AXIS_Z]);  // pen up, stay over the board
-    hoverSince = millis();
+  if (count) {
+    if (restLocked || park) {
+      goToRest();
+    }
+    else {
+      moveZ(restPose[AXIS_Z]);  // pen up, stay over the board
+      hoverSince = millis();
+    }
   }
   moveStepMs = savedStepMs;
+  zMoveStepMs = savedZStepMs;
   notifyDone();
 }
 
 // ---------------------------------------------------------------------------
 
-// Packet RX buffer. WORD_HUMAN is opcode + 5-byte header + 3 bytes/pose.
+// Packet RX buffer. WORD_HUMAN is opcode + 5-byte header + 3 bytes/pose,
+// [opcode][L][step][park][zStep] then the poses.
 // 128 bytes allows up to 40 poses in one packet (6 + 40*3 = 126).
 uint8_t buf[128];
 uint8_t bufLen = 0;
@@ -499,10 +530,10 @@ uint8_t expectedPacketLen() {
       return (uint8_t)(2 + SERVO_COUNT);
     case PKT_SET_MIN:
     case PKT_SET_MAX: return 3;
-    case PKT_CONFIG: return 5;
+    case PKT_CONFIG: return 7;
     case PKT_WORD_HUMAN:
       if (bufLen < 2) return 0;
-      // opcode + 4-byte header (L, stepMs, park, unused) + 3 bytes/pose.
+      // opcode + 4-byte header (L, stepMs, park, zStepMs) + 3 bytes/pose.
       {
         uint16_t total = (uint16_t)5 + (uint16_t)buf[1] * SERVO_COUNT;
         if (total > sizeof(buf)) return 0;
@@ -555,7 +586,7 @@ void handleByte(uint8_t b) {
 
   switch (type) {
     case PKT_WORD_HUMAN:
-      playWordHuman(buf + 5, buf[1], buf[2], buf[3] != 0);
+      playWordHuman(buf + 5, buf[1], buf[2], buf[4], buf[3] != 0);
       break;
     case PKT_REST: goToRest(); notifyDone(); break;
     case PKT_JOG: {
@@ -578,6 +609,8 @@ void handleByte(uint8_t b) {
       moveStepMs = clampMoveStepMs(buf[2]);
       zSettleMs = (uint16_t)buf[3] * 10;
       hoverTimeoutMs = (unsigned long)max(buf[4], (uint8_t)1) * 1000UL;
+      zMoveStepMs = clampMoveStepMs(buf[5]);
+      zEasePercent = min(buf[6], (uint8_t)100);
       break;
     case PKT_GOTO: goToCell(buf[1]); notifyDone(); break;
     case PKT_MOVE: {

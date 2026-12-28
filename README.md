@@ -136,15 +136,18 @@ App -> gantry:
 - `[0x08][L][stepMs][i0..iN]` — play one word at `stepMs` ms per 1-degree interpolation step
   (uint8, firmware clamps 5..200). The app's Settings slider sends words through this packet so
   Tristan can tune play speed without reflashing; a word in flight keeps its own rate.
-- `[0x0B][L][stepMs][cellMin][cellMax][curve][x,y,z x L]` — **WORD_HUMAN, the packet the app
+- `[0x0B][L][stepMs][park][zStepMs][x,y,z x L]` — **WORD_HUMAN, the packet the app
   actually plays with now.** `poses` are L absolute XYZ angles, each the cell's saved pose plus
   a fresh per-visit nudge (±2 deg per axis), so the stylus never taps the same spot twice in one
   game. `L` is bounded by the firmware packet buffer (currently max 40 poses per packet).
-  The firmware adds the human layer on top:
-  every segment eases via a cubic-in/out curve instead of a constant-speed stepper, the X axis
-  gets a slight perpendicular bow (`curve`, signed degrees, sign alternated per segment) so no
-  swipe is a straight line, and the inter-tile pause is a fresh uniform random inside the
-  `[cellMin, cellMax]` ms band (on-wire uint8, clamped 20..255). A word in flight keeps its own parameters.
+  X/Y run at `stepMs` ms per degree and the stylus Z axis at `zStepMs` (uint8 each, firmware
+  clamps 5..200; a zStepMs of 0 keeps Z matched to X/Y). Each move eases on a cosine-blend ramp
+  whose strength is set through CONFIG. `park` = 1 parks at rest when the word ends; 0 lifts the
+  stylus and hovers for the next word. A word in flight keeps its own rates.
+- `[0x0C][easePct][stepMs][zSettle][hoverS][zStepMs][zEasePct]` — motion tuning for moves made
+  outside word play (rest, jog, Go to): X/Y and Z easing 0..100% (0 = constant speed, 100 =
+  full S-curve), X/Y and Z ms per degree, Z settle pause in 10 ms units, idle hover timeout in
+  seconds. Not persisted on the arm; the app re-sends it before each word.
 - `[0x02]` — rest pose
 - `[0x03][servo][delta]` — jog one axis (int8 degrees), clamped to that axis's limits
 - `[0x04]` — read current pose (responds with POSE)
