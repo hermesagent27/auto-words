@@ -117,9 +117,9 @@ const armRestLocked = ref(false);
  * One queued arm word to play: absolute XYZ poses at a steady stepMs per
  * degree. Words run back-to-back; the app sends REST after the last.
  */
-type ArmQueueItem =
-  | { kind: "word"; stepMs: number; poses: number[] }
-  | { kind: "turn"; word: string };
+type ArmQueueItem
+  = | { kind: "word"; stepMs: number; poses: number[] }
+    | { kind: "turn"; word: string };
 
 // Two-handed mode: the arm plays some words of a set and you play the rest.
 const twoHanded = ref(false);
@@ -779,10 +779,14 @@ type PersistedSettings = {
   armMoveStepMs?: number;
   twoHanded?: boolean;
   manualSlots?: number[];
+  // Per device (like `camera`): whether the phone mount sits upside down and
+  // each frame must be rotated 180 degrees before detection.
+  cameraRotate180?: boolean;
 };
 
 const suggestionMode = ref<SuggestionMode>("score");
 const cameraWanted = ref(false);
+const cameraRotate180 = ref(false);
 let cameraStarted = false;
 
 function readSettingsCookie(): PersistedSettings | null {
@@ -801,6 +805,7 @@ function readSettingsCookie(): PersistedSettings | null {
       tune: parsed.tune,
       twoHanded: parsed.twoHanded === true,
       manualSlots: Array.isArray(parsed.manualSlots) ? parsed.manualSlots : undefined,
+      cameraRotate180: parsed.cameraRotate180 === true,
       armSpeedPercent: Number.isFinite(Number(parsed.armSpeedPercent))
         ? Math.min(100, Math.max(0, Math.round(Number(parsed.armSpeedPercent))))
         : undefined,
@@ -820,6 +825,7 @@ function persistSettings() {
     tune: { ...tune },
     twoHanded: twoHanded.value,
     manualSlots: [...manualSlots.value],
+    cameraRotate180: cameraRotate180.value,
   } satisfies PersistedSettings));
   document.cookie = `${SETTINGS_COOKIE}=${value}; ${COOKIE_MAX_AGE}`;
 }
@@ -1189,6 +1195,16 @@ function wordShadow(index: number): string {
 type ZoomTarget = { scale: number; ratioX: number; ratioY: number };
 const zoomCurrent = ref<ZoomTarget | null>(null);
 const zoomStyle = ref("scale(1)");
+// With the phone mounted upside down (cameraRotate180), captureSnapshot flips
+// every frame before detection, so the snapshot canvas and the SVG overlay
+// live in flipped frame space while the video element still shows raw frames.
+// The video therefore needs a plain 180 degree rotation around the zoom, and
+// the flipped space needs the rotation on both ends (equivalent to negating
+// the zoom translation), which keeps all three layers aligned and upright.
+const videoTransform = computed(() =>
+  cameraRotate180.value ? `rotate(180deg) ${zoomStyle.value}` : zoomStyle.value);
+const overlayTransform = computed(() =>
+  cameraRotate180.value ? `rotate(180deg) ${zoomStyle.value} rotate(180deg)` : zoomStyle.value);
 let zoomAnimation: number | null = null;
 let zoomFrom: { target: ZoomTarget; started: number } | null = null;
 
@@ -1410,7 +1426,19 @@ function captureSnapshot() {
     statusLine.value = "Unable to capture snapshot";
     return;
   }
-  scanContext.drawImage(source, 0, 0, width, height);
+  if (cameraRotate180.value) {
+    // Rotate the whole frame 180 degrees before cell numbering and OCR so the
+    // board reads upright with the phone mounted upside down. The reused
+    // context keeps no transform state, so save/restore wraps the flip.
+    scanContext.save();
+    scanContext.translate(width, height);
+    scanContext.scale(-1, -1);
+    scanContext.drawImage(source, 0, 0, width, height);
+    scanContext.restore();
+  }
+  else {
+    scanContext.drawImage(source, 0, 0, width, height);
+  }
   pending = { frame: scanCanvas, revision };
   void processSnapshots();
 }
@@ -1531,6 +1559,7 @@ onMounted(async () => {
   twoHanded.value = saved?.twoHanded === true;
   manualSlots.value = saved?.manualSlots ?? [2, 4];
   cameraWanted.value = saved?.camera === true;
+  cameraRotate180.value = saved?.cameraRotate180 === true;
   for (const t of TUNING)
     setTune(t.key, saved?.tune?.[t.key]);
   // Speed: prefer the new 0..100% setting; fall back to migrating the legacy
@@ -1604,6 +1633,18 @@ function toggleCamera() {
     cameraWanted.value = true;
     persistSettings();
     void startCameraOnce();
+  }
+}
+
+function toggleCameraRotate180(on: boolean) {
+  cameraRotate180.value = on;
+  persistSettings();
+  // The frozen snapshot, detection corners, and word paths are pinned to the
+  // old orientation; redetect so nothing stays mirrored across the frame
+  // center. captureSnapshot no-ops when the camera is off.
+  if (frozen.value || detection.value) {
+    resetBoard();
+    captureSnapshot();
   }
 }
 
@@ -1786,6 +1827,28 @@ const calibrateLabel = computed(() =>
               <span class="w-12 shrink-0 text-right font-mono text-xs">{{ armSpeedPercent }}%</span>
             </div>
             <div class="divider my-2" />
+            <div class="flex items-center justify-between">
+              <button
+                type="button"
+                class="flex cursor-pointer items-center gap-1 text-sm font-semibold"
+                :aria-expanded="openHelp === 'cameraRotate180'"
+                @click="toggleHelp('cameraRotate180')"
+              >
+                Rotate camera 180°
+                <Icon :name="openHelp === 'cameraRotate180' ? 'tabler:chevron-up' : 'tabler:chevron-down'" />
+              </button>
+              <input
+                type="checkbox"
+                class="toggle toggle-sm toggle-primary"
+                aria-label="Rotate camera 180 degrees"
+                :checked="cameraRotate180"
+                @change="toggleCameraRotate180(($event.target as HTMLInputElement).checked)"
+              >
+            </div>
+            <p v-if="openHelp === 'cameraRotate180'" class="mt-0.5 text-xs text-base-content/70">
+              Lets you mount the phone upside down. Each picture is flipped upright before cells are numbered and processed. Saved on this device only.
+            </p>
+            <div class="divider my-2" />
             <template v-for="(t, i) in TUNING" :key="t.key">
               <p v-if="t.group !== TUNING[i - 1]?.group" class="mt-2 text-sm font-semibold">
                 {{ t.group }}
@@ -1872,14 +1935,14 @@ const calibrateLabel = computed(() =>
             muted
             class="absolute inset-0 h-full w-full object-contain"
             :class="{ 'pointer-events-none': frozen }"
-            :style="{ transform: zoomStyle, transformOrigin: 'center center' }"
+            :style="{ transform: videoTransform, transformOrigin: 'center center' }"
           />
           <canvas
             v-show="frozen"
             ref="snapshotEl"
             class="absolute inset-0 h-full w-full bg-black object-contain"
             aria-label="Locked board snapshot"
-            :style="{ transform: zoomStyle, transformOrigin: 'center center' }"
+            :style="{ transform: overlayTransform, transformOrigin: 'center center' }"
           />
           <canvas ref="canvasEl" class="hidden" />
           <svg
@@ -1887,7 +1950,7 @@ const calibrateLabel = computed(() =>
             class="absolute inset-0 w-full h-full pointer-events-none"
             :viewBox="`0 0 ${frozen?.width || canvasEl?.width || 1} ${frozen?.height || canvasEl?.height || 1}`"
             preserveAspectRatio="xMidYMid meet"
-            :style="{ transform: zoomStyle, transformOrigin: 'center center' }"
+            :style="{ transform: overlayTransform, transformOrigin: 'center center' }"
           >
             <polygon
               :points="detection.map(p => `${p.x},${p.y}`).join(' ')"
@@ -2068,12 +2131,12 @@ const calibrateLabel = computed(() =>
                   type="number"
                   class="input input-xs w-14"
                   :value="draft[`min-${servo}`] ?? calibLimits[servo]?.min ?? ''"
-                  @input="typeDraft(`min-${servo}`, $event)"
                   placeholder="min"
                   min="0"
                   max="180"
                   aria-label="Minimum angle"
                   :disabled="!armConnected || armRestLocked"
+                  @input="typeDraft(`min-${servo}`, $event)"
                   @change="applyLimit(servo, 'min', Number(takeDraft(`min-${servo}`, $event)))"
                 >
                 –
@@ -2081,12 +2144,12 @@ const calibrateLabel = computed(() =>
                   type="number"
                   class="input input-xs w-14"
                   :value="draft[`max-${servo}`] ?? calibLimits[servo]?.max ?? ''"
-                  @input="typeDraft(`max-${servo}`, $event)"
                   placeholder="max"
                   min="0"
                   max="180"
                   aria-label="Maximum angle"
                   :disabled="!armConnected || armRestLocked"
+                  @input="typeDraft(`max-${servo}`, $event)"
                   @change="applyLimit(servo, 'max', Number(takeDraft(`max-${servo}`, $event)))"
                 >
               </span>
@@ -2178,9 +2241,9 @@ const calibrateLabel = computed(() =>
                   step="1"
                   :disabled="!approachLoaded"
                   :value="draft[`${calibrateCell}-${side}`] ?? approachDeg[calibrateCell]?.[side] ?? ''"
-                  @input="typeDraft(`${calibrateCell}-${side}`, $event)"
                   :placeholder="String(calibSelectedCellPoses?.[side === 'left' || side === 'right' ? 0 : 2] ?? '—')"
                   :aria-label="`Degrees approaching from the ${side}`"
+                  @input="typeDraft(`${calibrateCell}-${side}`, $event)"
                   @change="onApproachChange(side, takeDraft(`${calibrateCell}-${side}`, $event))"
                 >
                 <button
