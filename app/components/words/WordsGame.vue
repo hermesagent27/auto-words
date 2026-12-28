@@ -10,6 +10,8 @@ import { predictPathPosition, suggestedCombinations } from "~/utils/solver";
 
 // Servo display labels; the atmega's servo indices 0..2 are the gantry axes
 // X, Z, Y (wire order). The miniArm's base/shoulder/elbow/wrist joints are gone.
+// Z (stylus up/down) is a Hiwonder LFD-01M micro servo, rated 0.12 s/60° at
+// 4.8 V and 0.10 s/60° at 6 V (no load).
 const SERVO_NAMES = ["X", "Z", "Y"];
 // Calibrate panel renders rows in X, Y, Z order; wire order stays X, Z, Y.
 // Each entry is the wire servo index for that row.
@@ -54,25 +56,25 @@ let scanContext: CanvasRenderingContext2D | null = null;
 // the "Speed 0%" tuning value. A word in flight keeps its own rate.
 // Everything adjustable from Settings. Saved in the settings cookie.
 const TUNING = [
-  { group: "Arm motion", key: "easePct", label: "Easing % (0 = off)", def: 100, min: 0, max: 100, step: 5 },
-  { group: "Arm motion", key: "slowStepMs", label: "Speed 0% (ms/°)", def: 60, min: 5, max: 200, step: 1 },
-  { group: "Arm motion", key: "fastStepMs", label: "Speed 100% (ms/°)", def: 10, min: 5, max: 200, step: 1 },
-  { group: "Arm motion", key: "parkStepMs", label: "Rest/jog speed (ms/°)", def: 20, min: 5, max: 200, step: 1 },
-  { group: "Arm motion", key: "zSettleMs", label: "Z settle (ms)", def: 100, min: 0, max: 2550, step: 10 },
-  { group: "Arm motion", key: "hoverS", label: "Idle auto-park (s)", def: 3, min: 1, max: 60, step: 1 },
-  { group: "Words", key: "wordsPerSet", label: "Words per set", def: 4, min: 1, max: 10, step: 1 },
-  { group: "Words", key: "topCombos", label: "Random pick from top", def: 3, min: 1, max: 10, step: 1 },
-  { group: "Scanning", key: "rescanMs", label: "Rescan after set (ms)", def: 500, min: 0, max: 10000, step: 100 },
-  { group: "Scanning", key: "refreshMs", label: "No-arm refresh (ms)", def: 2500, min: 500, max: 20000, step: 100 },
-  { group: "Scanning", key: "scanMs", label: "Scan interval (ms)", def: 250, min: 100, max: 2000, step: 50 },
-  { group: "Jog", key: "jogDelayMs", label: "Hold delay (ms)", def: 350, min: 100, max: 2000, step: 50 },
-  { group: "Jog", key: "jogRepeatMs", label: "Repeat every (ms)", def: 150, min: 50, max: 1000, step: 10 },
-  { group: "Timeouts", key: "doneMinS", label: "Arm reply min (s)", def: 20, min: 5, max: 120, step: 1 },
-  { group: "Timeouts", key: "doneMarginS", label: "Arm reply margin (s)", def: 5, min: 0, max: 60, step: 1 },
-  { group: "Timeouts", key: "doneMaxS", label: "Arm reply max (s)", def: 180, min: 20, max: 600, step: 5 },
-  { group: "View", key: "zoomMargin", label: "Zoom margin", def: 1.08, min: 1, max: 2, step: 0.01 },
-  { group: "View", key: "zoomMax", label: "Max zoom", def: 4, min: 1, max: 8, step: 0.5 },
-  { group: "View", key: "zoomEaseMs", label: "Zoom easing (ms)", def: 260, min: 0, max: 2000, step: 10 },
+  { group: "Arm motion", key: "easePct", label: "Easing % (0 = off)", desc: "How gently moves start and stop. 0 is one constant speed.", def: 100, min: 0, max: 100, step: 5, firmware: "0–100%" },
+  { group: "Arm motion", key: "slowStepMs", label: "Speed 0% (ms/°)", desc: "Delay per degree with Arm speed at 0%. Higher is slower.", def: 60, min: 5, max: 200, step: 1, firmware: "5–200 ms/°" },
+  { group: "Arm motion", key: "fastStepMs", label: "Speed 100% (ms/°)", desc: "Delay per degree with Arm speed at 100%. Lower is faster.", def: 10, min: 5, max: 200, step: 1, firmware: "5–200 ms/°" },
+  { group: "Arm motion", key: "parkStepMs", label: "Rest/jog speed (ms/°)", desc: "Delay per degree for resting, jogging and Go to. Higher is slower.", def: 20, min: 5, max: 200, step: 1, firmware: "5–200 ms/°" },
+  { group: "Arm motion", key: "zSettleMs", label: "Z settle (ms)", desc: "Pause before and after the stylus moves up or down.", def: 100, min: 0, max: 2550, step: 10, firmware: "0–2550 ms" },
+  { group: "Arm motion", key: "hoverS", label: "Idle auto-park (s)", desc: "How long the arm waits over the board for a next word before resting.", def: 3, min: 1, max: 60, step: 1, firmware: "1–255 s" },
+  { group: "Words", key: "wordsPerSet", label: "Words per set", desc: "Most words played from one board.", def: 4, min: 1, max: 10, step: 1 },
+  { group: "Words", key: "topCombos", label: "Random pick from top", desc: "Picks randomly from this many best word sets. 1 always picks the best.", def: 3, min: 1, max: 10, step: 1 },
+  { group: "Scanning", key: "rescanMs", label: "Rescan after set (ms)", desc: "Wait after the last word before scanning the board again.", def: 500, min: 0, max: 10000, step: 100 },
+  { group: "Scanning", key: "refreshMs", label: "No-arm refresh (ms)", desc: "Without an arm, how long a locked board stays before rescanning.", def: 2500, min: 500, max: 20000, step: 100 },
+  { group: "Scanning", key: "scanMs", label: "Scan interval (ms)", desc: "How often the camera image is checked. Lower is faster but uses more battery.", def: 250, min: 100, max: 2000, step: 50 },
+  { group: "Jog", key: "jogDelayMs", label: "Hold delay (ms)", desc: "How long to hold − or + before it starts repeating.", def: 350, min: 100, max: 2000, step: 50 },
+  { group: "Jog", key: "jogRepeatMs", label: "Repeat every (ms)", desc: "Time between jogs while holding. Lower repeats faster.", def: 150, min: 50, max: 1000, step: 10 },
+  { group: "Timeouts", key: "doneMinS", label: "Arm reply min (s)", desc: "Shortest time to wait for the arm to reply before giving up.", def: 20, min: 5, max: 120, step: 1 },
+  { group: "Timeouts", key: "doneMarginS", label: "Arm reply margin (s)", desc: "Extra time added to the estimated time for each word.", def: 5, min: 0, max: 60, step: 1 },
+  { group: "Timeouts", key: "doneMaxS", label: "Arm reply max (s)", desc: "Longest time to wait for the arm to reply.", def: 180, min: 20, max: 600, step: 5 },
+  { group: "View", key: "zoomMargin", label: "Zoom margin", desc: "Space around the board when zoomed in. 1 is a tight fit.", def: 1.08, min: 1, max: 2, step: 0.01 },
+  { group: "View", key: "zoomMax", label: "Max zoom", desc: "The furthest the view can zoom in.", def: 4, min: 1, max: 8, step: 0.5 },
+  { group: "View", key: "zoomEaseMs", label: "Zoom easing (ms)", desc: "How long the zoom animation takes.", def: 260, min: 0, max: 2000, step: 10 },
 ] as const;
 type TuneKey = typeof TUNING[number]["key"];
 const tune = reactive(Object.fromEntries(TUNING.map(t => [t.key, t.def])) as Record<TuneKey, number>);
@@ -723,6 +725,12 @@ function scheduleBoardRefresh(delayMs = tune.refreshMs) {
 }
 
 const settingsOpen = ref(false);
+// Which setting's description is showing (one at a time).
+const openHelp = ref<string | null>(null);
+
+function toggleHelp(key: string) {
+  openHelp.value = openHelp.value === key ? null : key;
+}
 
 const SETTINGS_COOKIE = "words-settings-v1";
 const COOKIE_MAX_AGE = "path=/; max-age=31536000; samesite=strict";
@@ -1501,8 +1509,17 @@ const calibrateLabel = computed(() =>
             v-if="settingsOpen"
             class="absolute right-0 top-full z-50 mt-1 max-h-[70dvh] w-72 overflow-y-auto rounded-lg border-2 border-base-300 bg-base-200 p-2 shadow-lg"
           >
-            <p class="text-sm font-semibold">
+            <button
+              type="button"
+              class="flex w-full cursor-pointer items-center gap-1 text-sm font-semibold"
+              :aria-expanded="openHelp === 'suggest'"
+              @click="toggleHelp('suggest')"
+            >
               Suggest
+              <Icon :name="openHelp === 'suggest' ? 'tabler:chevron-up' : 'tabler:chevron-down'" />
+            </button>
+            <p v-if="openHelp === 'suggest'" class="mt-0.5 text-xs text-base-content/70">
+              Choose whether to favor the highest score or the longest words.
             </p>
             <div class="mt-1 grid grid-cols-2 gap-1">
               <button
@@ -1525,12 +1542,17 @@ const calibrateLabel = computed(() =>
               </button>
             </div>
             <div class="divider my-2" />
-            <p class="text-sm font-semibold">
+            <button
+              type="button"
+              class="flex w-full cursor-pointer items-center gap-1 text-sm font-semibold"
+              :aria-expanded="openHelp === 'speed'"
+              @click="toggleHelp('speed')"
+            >
               Arm speed
-            </p>
-            <p class="mt-0.5 text-xs text-base-content/70">
-              Motor speed as a percent. Right is faster; a word in flight keeps its own
-              rate since the firmware snapshots it per word.
+              <Icon :name="openHelp === 'speed' ? 'tabler:chevron-up' : 'tabler:chevron-down'" />
+            </button>
+            <p v-if="openHelp === 'speed'" class="mt-0.5 text-xs text-base-content/70">
+              How fast the arm moves while playing words. Changes apply to the next set sent. The arm's hard limit is 5 ms/° (fastest) to 200 ms/° (slowest).
             </p>
             <div class="mt-1 flex items-center gap-2">
               <input
@@ -1550,18 +1572,36 @@ const calibrateLabel = computed(() =>
               <p v-if="t.group !== TUNING[i - 1]?.group" class="mt-2 text-sm font-semibold">
                 {{ t.group }}
               </p>
-              <label class="mt-1 flex items-center justify-between gap-2 text-xs">
-                <span>{{ t.label }}</span>
+              <div class="mt-1 flex items-center justify-between gap-2 text-xs">
+                <button
+                  type="button"
+                  class="flex flex-1 cursor-pointer items-center gap-1 text-left"
+                  :aria-expanded="openHelp === t.key"
+                  @click="toggleHelp(t.key)"
+                >
+                  {{ t.label }}
+                  <Icon :name="openHelp === t.key ? 'tabler:chevron-up' : 'tabler:chevron-down'" class="shrink-0 opacity-60" />
+                </button>
                 <input
                   type="number"
                   class="input input-xs w-20"
+                  :aria-label="t.label"
                   :min="t.min"
                   :max="t.max"
                   :step="t.step"
                   :value="tune[t.key]"
                   @change="applyTune(t.key, ($event.target as HTMLInputElement).value)"
                 >
-              </label>
+              </div>
+              <p v-if="openHelp === t.key" class="mt-0.5 rounded bg-base-300 px-2 py-1 text-xs">
+                {{ t.desc }}
+                <span class="mt-0.5 block text-base-content/70">
+                  App range: {{ t.min }} to {{ t.max }}
+                </span>
+                <span v-if="'firmware' in t" class="block text-base-content/70">
+                  Arm hard limit: {{ t.firmware }}
+                </span>
+              </p>
             </template>
             <button type="button" class="btn btn-xs btn-ghost mt-2" @click="resetTune">
               Reset to defaults
