@@ -5,7 +5,7 @@
     "zSpeedPercent": 100,
     "tune": {
       "easePct": 40,
-      "zEasePct": 0,
+      "zEasePct": 100,
       "slowStepMs": 60,
       "fastStepMs": 5,
       "parkStepMs": 20,
@@ -33,5 +33,5 @@
       4
     ]
   },
-  "updatedAt": "2026-12-28T22:03:27.529Z"
+  "updatedAt": "2026-12-28T22:05:10.817Z"
 }
