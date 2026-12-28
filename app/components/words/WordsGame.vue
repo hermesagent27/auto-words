@@ -54,7 +54,8 @@ let scanContext: CanvasRenderingContext2D | null = null;
 // that maps onto the per-word interpolation step delay the firmware honors:
 // 100% = the "Speed 100%" tuning value, 0% =
 // the "Speed 0%" tuning value. A word in flight keeps its own rate.
-// Everything adjustable from Settings. Saved in the settings cookie.
+// Everything adjustable from Settings. Saved to GitHub (data/settings.json),
+// with the settings cookie as this device's fallback copy.
 const TUNING = [
   { group: "Arm motion", key: "easePct", label: "Easing % (0 = off)", desc: "How gently moves start and stop. 0 is one constant speed.", def: 100, min: 0, max: 100, step: 5, firmware: "0–100%" },
   { group: "Arm motion", key: "slowStepMs", label: "Speed 0% (ms/°)", desc: "Delay per degree with Arm speed at 0%. Higher is slower.", def: 60, min: 5, max: 200, step: 1, firmware: "5–200 ms/°" },
@@ -786,6 +787,99 @@ function persistSettings() {
 
 const wordToRemove = ref("");
 
+// What's being typed into a number box. The template re-renders on every scan
+// tick, which would otherwise overwrite the box with the old value mid-typing.
+const draft = reactive<Record<string, string>>({});
+
+function typeDraft(key: string, event: Event) {
+  draft[key] = (event.target as HTMLInputElement).value;
+}
+
+// Returns what was typed and lets the box show the real value again.
+function takeDraft(key: string, event: Event): string {
+  const raw = (event.target as HTMLInputElement).value;
+  delete draft[key];
+  return raw;
+}
+
+// Settings synced through GitHub. The camera toggle stays per device.
+const settingsSaveStatus = ref("");
+let settingsLoaded = false;
+let settingsSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let settingsSaving = false;
+let settingsDirty = false;
+// Changed on this device before GitHub answered; the load must not undo them.
+const settingsTouched = new Set<string>();
+
+function scheduleSettingsSave(key: string) {
+  settingsTouched.add(key);
+  settingsDirty = true;
+  if (!settingsLoaded)
+    return;
+  settingsSaveStatus.value = "Saving…";
+  if (settingsSaveTimer !== null)
+    clearTimeout(settingsSaveTimer);
+  settingsSaveTimer = setTimeout(() => {
+    settingsSaveTimer = null;
+    void saveSettings();
+  }, 1500);
+}
+
+async function saveSettings() {
+  // The in-flight save loops again if more edits land meanwhile.
+  if (settingsSaving)
+    return;
+  settingsSaving = true;
+  try {
+    while (settingsDirty) {
+      settingsDirty = false;
+      const settings = { suggestion: suggestionMode.value, armSpeedPercent: armSpeedPercent.value, tune: { ...tune } };
+      const res = await $fetch<{ saved: boolean; message?: string }>("/api/settings", { method: "POST", body: { settings } });
+      if (!res.saved)
+        throw new Error(res.message ?? "Settings were not saved");
+    }
+    settingsSaveStatus.value = "Saved to GitHub";
+  }
+  catch (error: unknown) {
+    settingsDirty = true; // retried on the next edit
+    settingsSaveStatus.value = `Not saved to GitHub: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  finally {
+    settingsSaving = false;
+  }
+}
+
+async function loadSettings() {
+  try {
+    const res = await $fetch<{ settings: Partial<PersistedSettings>; persisted: string }>("/api/settings");
+    if (res.persisted !== "github")
+      throw new Error("GitHub unavailable");
+    const remote = res.settings;
+    for (const t of TUNING) {
+      if (!settingsTouched.has(t.key) && remote.tune?.[t.key] !== undefined)
+        setTune(t.key, remote.tune[t.key]);
+    }
+    if (!settingsTouched.has("armSpeed") && remote.armSpeedPercent !== undefined)
+      armSpeedPercent.value = clamp(Math.round(remote.armSpeedPercent), 0, 100);
+    if (!settingsTouched.has("suggestion") && remote.suggestion && remote.suggestion !== suggestionMode.value)
+      applySuggestionMode(remote.suggestion, false);
+    settingsLoaded = true;
+    persistSettings();
+    if (scanTimer) {
+      clearInterval(scanTimer);
+      scanTimer = setInterval(captureSnapshot, tune.scanMs);
+    }
+    if (armConnected.value && !armSending && !armResting)
+      void sendArmConfig().catch(() => {});
+    // First run (no file yet) or edits made while loading: write them out.
+    if (!remote.tune || settingsDirty)
+      scheduleSettingsSave("initial");
+  }
+  catch {
+    settingsSaveStatus.value = "Couldn't load from GitHub. Changes stay on this device; reload to retry.";
+  }
+}
+
 function setTune(key: TuneKey, value: unknown) {
   const t = TUNING.find(item => item.key === key)!;
   const n = typeof value === "number" && Number.isFinite(value) ? value : t.def;
@@ -801,6 +895,7 @@ function sendArmConfig() {
 function applyTune(key: TuneKey, raw: string) {
   setTune(key, raw === "" ? undefined : Number(raw));
   persistSettings();
+  scheduleSettingsSave(key);
   if (key === "scanMs" && scanTimer) {
     clearInterval(scanTimer);
     scanTimer = setInterval(captureSnapshot, tune.scanMs);
@@ -825,6 +920,11 @@ function resetTune() {
 function applyArmSpeedPercent(value: number) {
   armSpeedPercent.value = Math.min(100, Math.max(0, Math.round(value)));
   persistSettings();
+  scheduleSettingsSave("armSpeed");
+}
+
+function onApproachChange(side: ApproachSide, raw: string) {
+  applyApproachDeg(side, raw === "" ? null : Number(raw));
 }
 
 // Set one approach angle for the selected cell. null clears it.
@@ -961,9 +1061,11 @@ function pickRandomTopCombination(board: Tile[][], mode: SuggestionMode): Scored
   return combos[randInt(0, combos.length - 1)]!.slice(0, tune.wordsPerSet);
 }
 
-function applySuggestionMode(mode: SuggestionMode) {
+function applySuggestionMode(mode: SuggestionMode, save = true) {
   suggestionMode.value = mode;
   persistSettings();
+  if (save)
+    scheduleSettingsSave("suggestion");
   if (!tiles.value || !trie.value)
     return;
   selectedWords.value = pickRandomTopCombination(tiles.value, mode);
@@ -1363,6 +1465,7 @@ onMounted(async () => {
     armSpeedPercent.value = ARM_SPEED_DEFAULT_PERCENT;
   }
   void loadApproachDeg();
+  void loadSettings();
   if (!cameraWanted.value) {
     statusLine.value = "Tap the camera button to start the camera";
   }
@@ -1589,8 +1692,9 @@ const calibrateLabel = computed(() =>
                   :min="t.min"
                   :max="t.max"
                   :step="t.step"
-                  :value="tune[t.key]"
-                  @change="applyTune(t.key, ($event.target as HTMLInputElement).value)"
+                  :value="draft[t.key] ?? tune[t.key]"
+                  @input="typeDraft(t.key, $event)"
+                  @change="applyTune(t.key, takeDraft(t.key, $event))"
                 >
               </div>
               <p v-if="openHelp === t.key" class="mt-0.5 rounded bg-base-300 px-2 py-1 text-xs">
@@ -1606,6 +1710,9 @@ const calibrateLabel = computed(() =>
             <button type="button" class="btn btn-xs btn-ghost mt-2" @click="resetTune">
               Reset to defaults
             </button>
+            <p v-if="settingsSaveStatus" class="mt-1 text-xs text-base-content/70" role="status">
+              {{ settingsSaveStatus }}
+            </p>
             <div class="divider my-2" />
             <p class="text-sm font-semibold">
               Remove a word
@@ -1832,25 +1939,27 @@ const calibrateLabel = computed(() =>
                 <input
                   type="number"
                   class="input input-xs w-14"
-                  :value="calibLimits[servo]?.min ?? ''"
+                  :value="draft[`min-${servo}`] ?? calibLimits[servo]?.min ?? ''"
+                  @input="typeDraft(`min-${servo}`, $event)"
                   placeholder="min"
                   min="0"
                   max="180"
                   aria-label="Minimum angle"
                   :disabled="!armConnected || armRestLocked"
-                  @change="applyLimit(servo, 'min', Number(($event.target as HTMLInputElement).value))"
+                  @change="applyLimit(servo, 'min', Number(takeDraft(`min-${servo}`, $event)))"
                 >
                 –
                 <input
                   type="number"
                   class="input input-xs w-14"
-                  :value="calibLimits[servo]?.max ?? ''"
+                  :value="draft[`max-${servo}`] ?? calibLimits[servo]?.max ?? ''"
+                  @input="typeDraft(`max-${servo}`, $event)"
                   placeholder="max"
                   min="0"
                   max="180"
                   aria-label="Maximum angle"
                   :disabled="!armConnected || armRestLocked"
-                  @change="applyLimit(servo, 'max', Number(($event.target as HTMLInputElement).value))"
+                  @change="applyLimit(servo, 'max', Number(takeDraft(`max-${servo}`, $event)))"
                 >
               </span>
             </div>
@@ -1940,10 +2049,11 @@ const calibrateLabel = computed(() =>
                   max="180"
                   step="1"
                   :disabled="!approachLoaded"
-                  :value="approachDeg[calibrateCell]?.[side] ?? ''"
+                  :value="draft[`${calibrateCell}-${side}`] ?? approachDeg[calibrateCell]?.[side] ?? ''"
+                  @input="typeDraft(`${calibrateCell}-${side}`, $event)"
                   :placeholder="String(calibSelectedCellPoses?.[side === 'left' || side === 'right' ? 0 : 2] ?? '—')"
                   :aria-label="`Degrees approaching from the ${side}`"
-                  @change="applyApproachDeg(side, ($event.target as HTMLInputElement).value === '' ? null : Number(($event.target as HTMLInputElement).value))"
+                  @change="onApproachChange(side, takeDraft(`${calibrateCell}-${side}`, $event))"
                 >
                 <button
                   type="button"
