@@ -4,8 +4,8 @@
     "armSpeedPercent": 80,
     "zSpeedPercent": 100,
     "tune": {
-      "easePct": 60,
-      "zEasePct": 100,
+      "easePct": 40,
+      "zEasePct": 0,
       "slowStepMs": 60,
       "fastStepMs": 5,
       "parkStepMs": 20,
@@ -33,5 +33,5 @@
       4
     ]
   },
-  "updatedAt": "2026-12-28T21:45:08.086Z"
+  "updatedAt": "2026-12-28T22:02:21.837Z"
 }
