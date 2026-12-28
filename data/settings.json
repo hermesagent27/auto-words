@@ -9,8 +9,9 @@
       "parkStepMs": 20,
       "zSettleMs": 100,
       "hoverS": 3,
-      "wordsPerSet": 3,
+      "wordsPerSet": 4,
       "topCombos": 3,
+      "manualTurnS": 4,
       "rescanMs": 500,
       "refreshMs": 2500,
       "scanMs": 250,
@@ -22,7 +23,12 @@
       "zoomMargin": 1.08,
       "zoomMax": 4,
       "zoomEaseMs": 260
-    }
+    },
+    "twoHanded": false,
+    "manualSlots": [
+      2,
+      4
+    ]
   },
-  "updatedAt": "2026-12-28T03:46:02.002Z"
+  "updatedAt": "2026-12-28T20:10:41.819Z"
 }
