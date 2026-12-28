@@ -13,7 +13,7 @@
       "zSettleMs": 100,
       "hoverS": 2,
       "wordsPerSet": 1,
-      "topCombos": 2,
+      "topCombos": 1,
       "manualTurnS": 4,
       "rescanMs": 0,
       "refreshMs": 2500,
@@ -33,5 +33,5 @@
       4
     ]
   },
-  "updatedAt": "2026-12-28T23:47:35.441Z"
+  "updatedAt": "2026-12-28T23:47:36.751Z"
 }
