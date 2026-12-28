@@ -14,7 +14,8 @@
  * The controller's servo channels now drive a 3-axis gantry that carries a
  * passive capacitive stylus over the word board:
  *   shield ch1/D7 -> X axis, gantry side-to-side (the old gripper motor)
- *   shield ch3/D5 -> Z axis, stylus up/down    (a new MG90S)
+ *   shield ch3/D5 -> Z axis, stylus up/down    (Hiwonder LFD-01M, replaced
+ *                                               the earlier MG90S)
  *   shield ch5/D3 -> Y axis, gantry fore-aft   (the old base motor)
  * Channels 2/4/6 are unplugged. Every axis rests at 90 degrees (mid-travel)
  * and the rig powers on, drives all three to rest, and sits holding there
