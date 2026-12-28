@@ -1,7 +1,7 @@
 {
   "settings": {
     "suggestion": "longest",
-    "armSpeedPercent": 80,
+    "armSpeedPercent": 100,
     "zSpeedPercent": 100,
     "tune": {
       "easePct": 40,
@@ -33,5 +33,5 @@
       4
     ]
   },
-  "updatedAt": "2026-12-28T22:05:10.817Z"
+  "updatedAt": "2026-12-28T22:06:30.589Z"
 }
