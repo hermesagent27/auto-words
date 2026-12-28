@@ -3,7 +3,7 @@
     "suggestion": "longest",
     "armSpeedPercent": 71,
     "tune": {
-      "easePct": 100,
+      "easePct": 70,
       "slowStepMs": 60,
       "fastStepMs": 10,
       "parkStepMs": 20,
@@ -24,5 +24,5 @@
       "zoomEaseMs": 260
     }
   },
-  "updatedAt": "2026-12-28T03:44:10.633Z"
+  "updatedAt": "2026-12-28T03:44:44.070Z"
 }
