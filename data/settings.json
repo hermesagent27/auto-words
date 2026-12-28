@@ -9,7 +9,7 @@
       "slowStepMs": 60,
       "fastStepMs": 10,
       "parkStepMs": 20,
-      "zParkStepMs": 20,
+      "zParkStepMs": 5,
       "zSettleMs": 100,
       "hoverS": 3,
       "wordsPerSet": 4,
@@ -33,5 +33,5 @@
       4
     ]
   },
-  "updatedAt": "2026-12-28T21:34:15.069Z"
+  "updatedAt": "2026-12-28T21:35:07.722Z"
 }
