@@ -2,11 +2,14 @@
   "settings": {
     "suggestion": "longest",
     "armSpeedPercent": 57,
+    "zSpeedPercent": 100,
     "tune": {
       "easePct": 90,
+      "zEasePct": 100,
       "slowStepMs": 60,
       "fastStepMs": 10,
       "parkStepMs": 20,
+      "zParkStepMs": 20,
       "zSettleMs": 100,
       "hoverS": 3,
       "wordsPerSet": 4,
@@ -30,5 +33,5 @@
       4
     ]
   },
-  "updatedAt": "2026-12-28T20:10:41.819Z"
+  "updatedAt": "2026-12-28T21:33:54.601Z"
 }
