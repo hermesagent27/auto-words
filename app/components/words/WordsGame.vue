@@ -36,6 +36,8 @@ let scanTimer: ReturnType<typeof setInterval> | null = null;
 let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 let playbackActive = false;
 let refreshDue = false;
+// True from sending the arm to rest until the rescan timer ends.
+let holdScan = false;
 let revision = 0;
 let working = false;
 let pending: { frame: HTMLCanvasElement; revision: number } | null = null;
@@ -69,7 +71,7 @@ const TUNING = [
   { group: "Words", key: "wordsPerSet", label: "Words per set", desc: "Most words played from one board.", def: 4, min: 1, max: 10, step: 1 },
   { group: "Words", key: "topCombos", label: "Random pick from top", desc: "Picks randomly from this many best word sets. 1 always picks the best.", def: 3, min: 1, max: 10, step: 1 },
   { group: "Words", key: "manualTurnS", label: "Your turn (s)", desc: "Two-handed mode: how long the arm waits while you enter your word.", def: 4, min: 1, max: 60, step: 1 },
-  { group: "Scanning", key: "rescanMs", label: "Rescan after set (ms)", desc: "Wait after the last word before scanning the board again.", def: 500, min: 0, max: 10000, step: 100 },
+  { group: "Scanning", key: "rescanMs", label: "Rescan after set (ms)", desc: "Wait after the arm is sent to rest before scanning the board again.", def: 500, min: 0, max: 10000, step: 100 },
   { group: "Scanning", key: "refreshMs", label: "No-arm refresh (ms)", desc: "Without an arm, how long a locked board stays before rescanning.", def: 2500, min: 500, max: 20000, step: 100 },
   { group: "Scanning", key: "scanMs", label: "Scan interval (ms)", desc: "How often the camera image is checked. Lower is faster but uses more battery.", def: 250, min: 100, max: 2000, step: 50 },
   { group: "Jog", key: "jogDelayMs", label: "Hold delay (ms)", desc: "How long to hold − or + before it starts repeating.", def: 350, min: 100, max: 2000, step: 50 },
@@ -285,11 +287,15 @@ async function armSendNext(): Promise<void> {
   if (!next) {
     armSending = false;
     restAfterSet();
+    // The rescan timer below replaces any refresh that came due mid-set.
+    refreshDue = false;
     finishPlayback();
-    // Every word is done: rescan while the arm heads back to rest.
-    // (Only here, so a failed send doesn't loop.)
-    if (frozen.value && scanning.value)
+    // Every word is done: hold scanning while the arm heads back to rest,
+    // then rescan. (Only here, so a failed send doesn't loop.)
+    if (frozen.value && scanning.value) {
+      holdScan = true;
       scheduleBoardRefresh(tune.rescanMs);
+    }
     return;
   }
   if (next.kind === "turn") {
@@ -740,6 +746,7 @@ function resetBoard() {
   clearRefreshTimer();
   stopPlayback();
   refreshDue = false;
+  holdScan = false;
   revision++;
   pending = null;
   consensus.reset();
@@ -1431,7 +1438,7 @@ function captureSnapshot() {
     return;
   // Nothing to do while the arm is being sent words: the board is a frozen
   // snapshot on screen anyway and scanning resumes once the queue drains.
-  if (playbackActive)
+  if (playbackActive || holdScan)
     return;
   const source = captureFrame();
   if (!source)
