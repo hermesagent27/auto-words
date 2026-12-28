@@ -7,7 +7,7 @@
       "easePct": 90,
       "zEasePct": 100,
       "slowStepMs": 60,
-      "fastStepMs": 10,
+      "fastStepMs": 7,
       "parkStepMs": 20,
       "zParkStepMs": 5,
       "zSettleMs": 0,
@@ -33,5 +33,5 @@
       4
     ]
   },
-  "updatedAt": "2026-12-28T21:35:19.694Z"
+  "updatedAt": "2026-12-28T21:35:54.916Z"
 }
