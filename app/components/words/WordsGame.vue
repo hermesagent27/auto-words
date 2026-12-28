@@ -38,6 +38,10 @@ let playbackActive = false;
 let refreshDue = false;
 // True from sending the arm to rest until the rescan timer ends.
 let holdScan = false;
+// True from sending a motion command until the arm reports it has stopped.
+let armMoving = false;
+let armMovingUntil = 0;
+let armMovingTimer: ReturnType<typeof setTimeout> | null = null;
 let revision = 0;
 let working = false;
 let pending: { frame: HTMLCanvasElement; revision: number } | null = null;
@@ -71,7 +75,7 @@ const TUNING = [
   { group: "Words", key: "wordsPerSet", label: "Words per set", desc: "Most words played from one board.", def: 4, min: 1, max: 10, step: 1 },
   { group: "Words", key: "topCombos", label: "Random pick from top", desc: "Picks randomly from this many best word sets. 1 always picks the best.", def: 3, min: 1, max: 10, step: 1 },
   { group: "Words", key: "manualTurnS", label: "Your turn (s)", desc: "Two-handed mode: how long the arm waits while you enter your word.", def: 4, min: 1, max: 60, step: 1 },
-  { group: "Scanning", key: "rescanMs", label: "Rescan after set (ms)", desc: "Wait after the arm is sent to rest before scanning the board again.", def: 500, min: 0, max: 10000, step: 100 },
+  { group: "Scanning", key: "rescanMs", label: "Rescan after set (ms)", desc: "Wait after the arm reaches rest before scanning the board again.", def: 500, min: 0, max: 10000, step: 100 },
   { group: "Scanning", key: "refreshMs", label: "No-arm refresh (ms)", desc: "Without an arm, how long a locked board stays before rescanning.", def: 2500, min: 500, max: 20000, step: 100 },
   { group: "Scanning", key: "scanMs", label: "Scan interval (ms)", desc: "How often the camera image is checked. Lower is faster but uses more battery.", def: 250, min: 100, max: 2000, step: 50 },
   { group: "Jog", key: "jogDelayMs", label: "Hold delay (ms)", desc: "How long to hold − or + before it starts repeating.", def: 350, min: 100, max: 2000, step: 50 },
@@ -200,17 +204,41 @@ function loadPersistedArmPoses(): Promise<void> {
   return posesLoadPromise;
 }
 
+// Block scanning and drop any frame already being read. maxMs is the fallback
+// if the arm never replies (e.g. a jog at its limit).
+function armStarted(maxMs = tune.doneMinS * 1000) {
+  armMoving = true;
+  revision++;
+  pending = null;
+  consensus.interrupt();
+  armMovingUntil = Math.max(armMovingUntil, Date.now() + maxMs);
+  if (armMovingTimer !== null)
+    clearTimeout(armMovingTimer);
+  armMovingTimer = setTimeout(armStopped, armMovingUntil - Date.now());
+}
+
+function armStopped() {
+  armMoving = false;
+  armMovingUntil = 0;
+  if (armMovingTimer !== null)
+    clearTimeout(armMovingTimer);
+  armMovingTimer = null;
+}
+
 const arm = createArmBle({
   onStatus: (status) => {
     armStatus.value = status;
-    if (status !== "connected")
+    if (status !== "connected") {
+      armStopped();
       endRest();
+    }
     // Pulled the plug mid-lock? Without the arm there is no DONE to rescan
     // on, so fall back to the no-arm time-based refresh.
     if (status !== "connected" && frozen.value && !playbackActive && scanning.value)
       scheduleBoardRefresh();
   },
   onDone: () => {
+    armStopped();
     // A stray DONE (e.g. Rest arm) must not cut your turn short.
     if (turnTimer !== null)
       return;
@@ -225,6 +253,7 @@ const arm = createArmBle({
   },
   onRestLock: (locked) => {
     armRestLocked.value = locked;
+    armStopped();
     if (locked) {
       lastGoToCell = null;
       stopJogHold();
@@ -236,6 +265,8 @@ const arm = createArmBle({
     }
   },
   onPose: (pose) => {
+    // The firmware only sends this when it isn't moving.
+    armStopped();
     // Live readout always tracks the arm. The Captured row only updates on an
     // explicit "Capture current pose" tap (see capturePose()); auto-overwriting
     // it on every POSE notify fought the user mid-jog and clobbered unsaved
@@ -269,10 +300,14 @@ function endRest() {
   armRestTimer = null;
   if (armSending)
     void armSendNext();
+  // The rescan wait starts once the arm is back at rest.
+  else if (holdScan && scanning.value)
+    scheduleBoardRefresh(tune.rescanMs);
 }
 
 function restAfterSet() {
   armResting = true;
+  armStarted();
   armRestTimer = setTimeout(endRest, tune.doneMinS * 1000);
   arm.send.rest().catch((error: unknown) => {
     armError.value = error instanceof Error ? error.message : String(error);
@@ -294,7 +329,8 @@ async function armSendNext(): Promise<void> {
     // then rescan. (Only here, so a failed send doesn't loop.)
     if (frozen.value && scanning.value) {
       holdScan = true;
-      scheduleBoardRefresh(tune.rescanMs);
+      // Cancel any older refresh; endRest() schedules the next one.
+      clearRefreshTimer();
     }
     return;
   }
@@ -310,6 +346,7 @@ async function armSendNext(): Promise<void> {
   try {
     await sendArmConfig();
     statusLine.value = "Arm is playing…";
+    armStarted(estimateWordTimeoutMs(next));
     await arm.send.wordHuman(next.stepMs, next.zStepMs, false, next.poses);
     if (armDoneTimeout !== null)
       clearTimeout(armDoneTimeout);
@@ -421,6 +458,7 @@ async function connectArm() {
 async function armRest() {
   armError.value = null;
   try {
+    armStarted();
     await arm.send.rest();
     lastGoToCell = null;
   }
@@ -440,6 +478,7 @@ let jogRepeatTimer: ReturnType<typeof setInterval> | null = null;
 
 async function jogServo(servo: number, delta: number, quiet = false) {
   try {
+    armStarted(Math.abs(delta) * Math.max(tune.parkStepMs, tune.zParkStepMs) + 500);
     await arm.send.jog(servo, delta, quiet);
     // The firmware reports POSE when each eased jog lands, so taps need no
     // explicit readPose to keep the live readout honest (see onPose).
@@ -517,6 +556,7 @@ async function testGoToCell() {
   const cell = calibrateCell.value;
   try {
     if (cell === REST_SLOT) {
+      armStarted();
       await arm.send.goToPose(cell);
       lastGoToCell = null;
       return;
@@ -526,6 +566,7 @@ async function testGoToCell() {
       armError.value = "No saved pose for this cell yet";
       return;
     }
+    armStarted();
     await arm.send.moveTo(pose);
     lastGoToCell = cell;
   }
@@ -1438,7 +1479,7 @@ function captureSnapshot() {
     return;
   // Nothing to do while the arm is being sent words: the board is a frozen
   // snapshot on screen anyway and scanning resumes once the queue drains.
-  if (playbackActive || holdScan)
+  if (playbackActive || holdScan || armMoving)
     return;
   const source = captureFrame();
   if (!source)
