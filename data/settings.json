@@ -1,0 +1,28 @@
+{
+  "settings": {
+    "suggestion": "longest",
+    "armSpeedPercent": 71,
+    "tune": {
+      "easePct": 100,
+      "slowStepMs": 60,
+      "fastStepMs": 10,
+      "parkStepMs": 20,
+      "zSettleMs": 100,
+      "hoverS": 3,
+      "wordsPerSet": 4,
+      "topCombos": 3,
+      "rescanMs": 500,
+      "refreshMs": 2500,
+      "scanMs": 250,
+      "jogDelayMs": 350,
+      "jogRepeatMs": 150,
+      "doneMinS": 20,
+      "doneMarginS": 5,
+      "doneMaxS": 180,
+      "zoomMargin": 1.08,
+      "zoomMax": 4,
+      "zoomEaseMs": 260
+    }
+  },
+  "updatedAt": "2026-12-28T03:44:10.633Z"
+}
