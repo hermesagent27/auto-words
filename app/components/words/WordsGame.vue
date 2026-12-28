@@ -65,6 +65,7 @@ const TUNING = [
   { group: "Arm motion", key: "hoverS", label: "Idle auto-park (s)", desc: "How long the arm waits over the board for a next word before resting.", def: 3, min: 1, max: 60, step: 1, firmware: "1–255 s" },
   { group: "Words", key: "wordsPerSet", label: "Words per set", desc: "Most words played from one board.", def: 4, min: 1, max: 10, step: 1 },
   { group: "Words", key: "topCombos", label: "Random pick from top", desc: "Picks randomly from this many best word sets. 1 always picks the best.", def: 3, min: 1, max: 10, step: 1 },
+  { group: "Words", key: "manualTurnS", label: "Your turn (s)", desc: "Two-handed mode: how long the arm waits while you enter your word.", def: 4, min: 1, max: 60, step: 1 },
   { group: "Scanning", key: "rescanMs", label: "Rescan after set (ms)", desc: "Wait after the last word before scanning the board again.", def: 500, min: 0, max: 10000, step: 100 },
   { group: "Scanning", key: "refreshMs", label: "No-arm refresh (ms)", desc: "Without an arm, how long a locked board stays before rescanning.", def: 2500, min: 500, max: 20000, step: 100 },
   { group: "Scanning", key: "scanMs", label: "Scan interval (ms)", desc: "How often the camera image is checked. Lower is faster but uses more battery.", def: 250, min: 100, max: 2000, step: 50 },
@@ -116,7 +117,18 @@ const armRestLocked = ref(false);
  * One queued arm word to play: absolute XYZ poses at a steady stepMs per
  * degree. Words run back-to-back; the app sends REST after the last.
  */
-type ArmQueueItem = { kind: "word"; stepMs: number; poses: number[] };
+type ArmQueueItem =
+  | { kind: "word"; stepMs: number; poses: number[] }
+  | { kind: "turn"; word: string };
+
+// Two-handed mode: the arm plays some words of a set and you play the rest.
+const twoHanded = ref(false);
+const manualSlots = ref<number[]>([2, 4]); // 1-based positions you play
+let turnTimer: ReturnType<typeof setTimeout> | null = null;
+
+function isManual(index: number): boolean {
+  return twoHanded.value && manualSlots.value.includes(index + 1);
+}
 const armSendQueue: ArmQueueItem[] = [];
 let armSending = false;
 // True while the end-of-set REST is in flight; new words wait for its DONE.
@@ -190,6 +202,9 @@ const arm = createArmBle({
       scheduleBoardRefresh();
   },
   onDone: () => {
+    // A stray DONE (e.g. Rest arm) must not cut your turn short.
+    if (turnTimer !== null)
+      return;
     if (armResting) {
       endRest();
       return;
@@ -270,8 +285,18 @@ async function armSendNext(): Promise<void> {
       scheduleBoardRefresh(tune.rescanMs);
     return;
   }
+  if (next.kind === "turn") {
+    // No button: after the wait, assume the word was entered.
+    statusLine.value = `Your turn: ${next.word.toUpperCase()}`;
+    turnTimer = setTimeout(() => {
+      turnTimer = null;
+      void armSendNext();
+    }, tune.manualTurnS * 1000);
+    return;
+  }
   try {
     await sendArmConfig();
+    statusLine.value = "Arm is playing…";
     await arm.send.wordHuman(next.stepMs, false, next.poses);
     if (armDoneTimeout !== null)
       clearTimeout(armDoneTimeout);
@@ -650,6 +675,11 @@ function sendWordsToArm() {
   let from: number | null = null;
   for (let index = 0; index < selectedWords.value.length; index++) {
     const word = selectedWords.value[index]!;
+    // Your words don't move the arm, so "from" stays where it last was.
+    if (isManual(index)) {
+      items.push({ kind: "turn", word: word.word });
+      continue;
+    }
     const cells = currentCellIndices(word, selectedWords.value.slice(0, index));
     const poses = wordToPoseList(cells, from);
     if (!poses) {
@@ -665,7 +695,7 @@ function sendWordsToArm() {
   armSending = true;
   playbackActive = true;
   lastGoToCell = null; // the set ends parked at rest
-  statusLine.value = `Sending ${items.length} word${items.length === 1 ? "" : "s"} to the arm…`;
+  statusLine.value = "Starting the set…";
   if (!armResting)
     void armSendNext();
 }
@@ -683,6 +713,9 @@ function finishPlayback() {
 function stopPlayback() {
   armSendQueue.length = 0;
   armSending = false;
+  if (turnTimer !== null)
+    clearTimeout(turnTimer);
+  turnTimer = null;
   if (armDoneTimeout !== null)
     clearTimeout(armDoneTimeout);
   armDoneTimeout = null;
@@ -744,6 +777,8 @@ type PersistedSettings = {
   // Legacy (v0.5.x): the raw ms/deg slider value. Migrated to a percent on
   // read, then dropped on the next persist.
   armMoveStepMs?: number;
+  twoHanded?: boolean;
+  manualSlots?: number[];
 };
 
 const suggestionMode = ref<SuggestionMode>("score");
@@ -764,6 +799,8 @@ function readSettingsCookie(): PersistedSettings | null {
       suggestion,
       camera: parsed.camera === true,
       tune: parsed.tune,
+      twoHanded: parsed.twoHanded === true,
+      manualSlots: Array.isArray(parsed.manualSlots) ? parsed.manualSlots : undefined,
       armSpeedPercent: Number.isFinite(Number(parsed.armSpeedPercent))
         ? Math.min(100, Math.max(0, Math.round(Number(parsed.armSpeedPercent))))
         : undefined,
@@ -781,6 +818,8 @@ function persistSettings() {
     camera: cameraWanted.value,
     armSpeedPercent: armSpeedPercent.value,
     tune: { ...tune },
+    twoHanded: twoHanded.value,
+    manualSlots: [...manualSlots.value],
   } satisfies PersistedSettings));
   document.cookie = `${SETTINGS_COOKIE}=${value}; ${COOKIE_MAX_AGE}`;
 }
@@ -833,7 +872,7 @@ async function saveSettings() {
   try {
     while (settingsDirty) {
       settingsDirty = false;
-      const settings = { suggestion: suggestionMode.value, armSpeedPercent: armSpeedPercent.value, tune: { ...tune } };
+      const settings = { suggestion: suggestionMode.value, armSpeedPercent: armSpeedPercent.value, tune: { ...tune }, twoHanded: twoHanded.value, manualSlots: manualSlots.value };
       const res = await $fetch<{ saved: boolean; message?: string }>("/api/settings", { method: "POST", body: { settings } });
       if (!res.saved)
         throw new Error(res.message ?? "Settings were not saved");
@@ -863,6 +902,10 @@ async function loadSettings() {
       armSpeedPercent.value = clamp(Math.round(remote.armSpeedPercent), 0, 100);
     if (!settingsTouched.has("suggestion") && remote.suggestion && remote.suggestion !== suggestionMode.value)
       applySuggestionMode(remote.suggestion, false);
+    if (!settingsTouched.has("twoHanded") && remote.twoHanded !== undefined)
+      twoHanded.value = remote.twoHanded;
+    if (!settingsTouched.has("manualSlots") && remote.manualSlots)
+      manualSlots.value = remote.manualSlots;
     settingsLoaded = true;
     persistSettings();
     if (scanTimer) {
@@ -889,7 +932,11 @@ function setTune(key: TuneKey, value: unknown) {
 let configTimer: ReturnType<typeof setTimeout> | null = null;
 
 function sendArmConfig() {
-  return arm.send.config(tune.easePct, tune.parkStepMs, tune.zSettleMs, tune.hoverS);
+  // Keep the arm hovering through your turns instead of auto-parking.
+  const hoverS = twoHanded.value
+    ? Math.min(255, Math.max(tune.hoverS, tune.manualTurnS * manualSlots.value.length + 5))
+    : tune.hoverS;
+  return arm.send.config(tune.easePct, tune.parkStepMs, tune.zSettleMs, hoverS);
 }
 
 function applyTune(key: TuneKey, raw: string) {
@@ -921,6 +968,20 @@ function applyArmSpeedPercent(value: number) {
   armSpeedPercent.value = Math.min(100, Math.max(0, Math.round(value)));
   persistSettings();
   scheduleSettingsSave("armSpeed");
+}
+
+function toggleTwoHanded(on: boolean) {
+  twoHanded.value = on;
+  persistSettings();
+  scheduleSettingsSave("twoHanded");
+}
+
+function toggleManualSlot(slot: number) {
+  manualSlots.value = manualSlots.value.includes(slot)
+    ? manualSlots.value.filter(s => s !== slot)
+    : [...manualSlots.value, slot].sort((a, b) => a - b);
+  persistSettings();
+  scheduleSettingsSave("manualSlots");
 }
 
 function onApproachChange(side: ApproachSide, raw: string) {
@@ -1092,8 +1153,27 @@ const paths = computed(() => {
 const colors = ["#ef4444", "#facc15", "#16a34a", "#3b82f6"];
 const fallbackColor = "#000000";
 
+const botColors = ["#ef4444", "#f97316", "#000000"]; // red, orange, black
+const manualColors = ["#a3e635", "#16a34a", "#3b82f6"]; // lime, green, blue
+
 function colorAt(index: number): string {
-  return colors[index] ?? fallbackColor;
+  if (!twoHanded.value)
+    return colors[index] ?? fallbackColor;
+  // Count earlier words played by the same hand; repeat after three.
+  const manual = isManual(index);
+  let nth = 0;
+  for (let i = 0; i < index; i++) {
+    if (isManual(i) === manual)
+      nth++;
+  }
+  return (manual ? manualColors : botColors)[nth % 3]!;
+}
+
+// Black needs a white outline to show on the dark word banner.
+function wordShadow(index: number): string {
+  return colorAt(index) === "#000000"
+    ? "-1px -1px 0 #fff, 1px -1px 0 #fff, -1px 1px 0 #fff, 1px 1px 0 #fff"
+    : "0 1px 2px rgba(0,0,0,0.9), 0 0 1px rgba(0,0,0,0.9)";
 }
 
 /**
@@ -1448,6 +1528,8 @@ onMounted(async () => {
     document.cookie = "words-suggestion-mode=; path=/; max-age=0";
   const saved = readSettingsCookie();
   suggestionMode.value = saved?.suggestion ?? "score";
+  twoHanded.value = saved?.twoHanded === true;
+  manualSlots.value = saved?.manualSlots ?? [2, 4];
   cameraWanted.value = saved?.camera === true;
   for (const t of TUNING)
     setTune(t.key, saved?.tune?.[t.key]);
@@ -1645,6 +1727,39 @@ const calibrateLabel = computed(() =>
               </button>
             </div>
             <div class="divider my-2" />
+            <div class="flex items-center justify-between">
+              <button
+                type="button"
+                class="flex cursor-pointer items-center gap-1 text-sm font-semibold"
+                :aria-expanded="openHelp === 'twoHanded'"
+                @click="toggleHelp('twoHanded')"
+              >
+                Two-handed mode
+                <Icon :name="openHelp === 'twoHanded' ? 'tabler:chevron-up' : 'tabler:chevron-down'" />
+              </button>
+              <input
+                type="checkbox"
+                class="toggle toggle-sm toggle-primary"
+                aria-label="Two-handed mode"
+                :checked="twoHanded"
+                @change="toggleTwoHanded(($event.target as HTMLInputElement).checked)"
+              >
+            </div>
+            <p v-if="openHelp === 'twoHanded'" class="mt-0.5 text-xs text-base-content/70">
+              You and the arm split each set. Check the words you'll play.
+            </p>
+            <div v-if="twoHanded" class="mt-1 flex flex-wrap gap-2">
+              <label v-for="n in tune.wordsPerSet" :key="n" class="flex cursor-pointer items-center gap-1 text-xs">
+                <input
+                  type="checkbox"
+                  class="checkbox checkbox-xs"
+                  :checked="manualSlots.includes(n)"
+                  @change="toggleManualSlot(n)"
+                >
+                Word {{ n }}
+              </label>
+            </div>
+            <div class="divider my-2" />
             <button
               type="button"
               class="flex w-full cursor-pointer items-center gap-1 text-sm font-semibold"
@@ -1782,6 +1897,19 @@ const calibrateLabel = computed(() =>
               opacity="0.7"
             />
             <template v-for="(path, index) in paths" :key="index">
+              <template v-if="colorAt(index) === '#000000'">
+                <line
+                  v-for="(point, i) in path.slice(1)"
+                  :key="`outline-${i}`"
+                  :x1="path[i]!.x"
+                  :y1="path[i]!.y"
+                  :x2="point.x"
+                  :y2="point.y"
+                  stroke="white"
+                  stroke-width="18"
+                  stroke-linecap="round"
+                />
+              </template>
               <line
                 v-for="(point, i) in path.slice(1)"
                 :key="i"
@@ -1817,7 +1945,7 @@ const calibrateLabel = computed(() =>
                 v-for="(word, i) in selectedWords"
                 :key="`${word.word}-${i}`"
                 class="text-4xl font-black uppercase leading-none tracking-wide"
-                :style="{ color: colorAt(i), textShadow: '0 1px 2px rgba(0,0,0,0.9), 0 0 1px rgba(0,0,0,0.9)' }"
+                :style="{ color: colorAt(i), textShadow: wordShadow(i) }"
               >{{ word.word }}</span>
             </div>
             <div class="mt-1 flex items-center gap-2">
