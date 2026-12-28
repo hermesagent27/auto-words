@@ -11,7 +11,7 @@
       "parkStepMs": 20,
       "zParkStepMs": 5,
       "zSettleMs": 100,
-      "hoverS": 1,
+      "hoverS": 2,
       "wordsPerSet": 4,
       "topCombos": 2,
       "manualTurnS": 4,
@@ -33,5 +33,5 @@
       4
     ]
   },
-  "updatedAt": "2026-12-28T23:39:06.395Z"
+  "updatedAt": "2026-12-28T23:44:44.258Z"
 }
