@@ -256,61 +256,49 @@ void discardIncoming();
 // line in joint space. moveStepMs is the ms-per-tick rate; one tick = 1
 // degree on the dominant axis.
 
-void writeServo(uint8_t idx, uint8_t deg) {
-  if (deg < servoMin[idx]) deg = servoMin[idx];
-  if (deg > servoMax[idx]) deg = servoMax[idx];
-  servos[idx].write(deg);
+// Same degree -> pulse mapping Servo.write() uses, so saved poses don't shift.
+uint16_t degToUs(uint8_t deg) {
+  return map(deg, 0, 180, MIN_PULSE_WIDTH, MAX_PULSE_WIDTH);
 }
 
-// Per-tick progress of a move, 0..255 fixed point, on a cosine S-curve:
-// slow out of the stop, fast mid-stroke, slow into the next stop. This is the
-// letter-to-letter / jog-step anti-jerk ease. Monotone by construction:
-// endpoints are pinned exactly (t=0 -> 0, t=maxDelta -> 255) and the body is
-// sin^2 over [0, pi], which never decreases on a fixed t. No piecewise branch,
-// so there is no midpoint fold like the old cubic had (the ~20deg jerk bug).
-uint8_t easeRamp255(uint16_t t, uint16_t maxDelta) {
-  if (t == 0) return 0;
-  if (t >= maxDelta) return 255;
-  float x = (float)t / (float)maxDelta;            // 0..1
-  float s = sinf((float)M_PI * 0.5f * x);          // 0..1, first quarter wave
-  float k = easePercent / 100.0f;                  // blend linear -> S-curve
-  return (uint8_t)roundf((x + (s * s - x) * k) * 255.0f);
+// Progress of a move, 0.0..1.0, blended linear -> cosine S-curve by easePercent.
+float easeRamp(uint16_t t, uint16_t maxDelta) {
+  if (t >= maxDelta) return 1.0f;
+  float x = (float)t / (float)maxDelta;
+  float s = sinf((float)M_PI * 0.5f * x);
+  float k = easePercent / 100.0f;
+  return x + (s * s - x) * k;
 }
 
-// Move every axis from currentPose to pose[] over maxDelta ticks, eased on a
-// cosine S-curve so no move slams at either end. Integer per-axis stepping off
-// a fixed-point ramp; the dominant axis still spans 1 deg/tick of travel, the
-// others are proportionally spread so they land on the final tick together.
+// Move every axis from currentPose to requested[] so they all start and land
+// on the same tick. Interpolates in microseconds (~0.1 deg), so a short axis
+// glides alongside a long one instead of waiting between whole-degree steps.
 void moveToAbsolute(const uint8_t* requested) {
-  // Clamp up front so an axis never counts through unreachable degrees.
   uint8_t pose[SERVO_COUNT];
-  for (uint8_t i = 0; i < SERVO_COUNT; i++)
-    pose[i] = constrain(requested[i], servoMin[i], servoMax[i]);
-  uint8_t start[SERVO_COUNT];
+  int16_t startUs[SERVO_COUNT], endUs[SERVO_COUNT];
   uint8_t maxDelta = 0;
   for (uint8_t i = 0; i < SERVO_COUNT; i++) {
-    start[i] = currentPose[i];
+    pose[i] = constrain(requested[i], servoMin[i], servoMax[i]);
+    startUs[i] = degToUs(currentPose[i]);
+    endUs[i] = degToUs(pose[i]);
     uint8_t d = (uint8_t)abs((int16_t)pose[i] - (int16_t)currentPose[i]);
     if (d > maxDelta) maxDelta = d;
   }
   if (!maxDelta) return;
 
+  // One tick per degree of the longest axis, same duration as before.
   for (uint8_t t = 1; t <= maxDelta; t++) {
-    uint8_t eased = easeRamp255(t, maxDelta);
+    float p = easeRamp(t, maxDelta);
     for (uint8_t i = 0; i < SERVO_COUNT; i++) {
-      int16_t delta = (int16_t)pose[i] - (int16_t)start[i];
-      int16_t stepped = (int16_t)(((int32_t)delta * eased) / 255);
-      int16_t next = (int16_t)start[i] + stepped;
-      if (delta > 0 && next > (int16_t)pose[i]) next = (int16_t)pose[i];
-      if (delta < 0 && next < (int16_t)pose[i]) next = (int16_t)pose[i];
-      if ((uint8_t)next != currentPose[i]) {
-        currentPose[i] = (uint8_t)next;
-        writeServo(i, currentPose[i]);
-      }
+      if (startUs[i] == endUs[i]) continue;
+      int16_t us = startUs[i] + (int16_t)lroundf((endUs[i] - startUs[i]) * p);
+      servos[i].writeMicroseconds(constrain(us, (int16_t)degToUs(servoMin[i]),
+                                                (int16_t)degToUs(servoMax[i])));
     }
     delay(moveStepMs);
     discardIncoming();
   }
+  for (uint8_t i = 0; i < SERVO_COUNT; i++) currentPose[i] = pose[i];
 }
 
 uint16_t clampMoveStepMs(uint16_t stepMs) {
