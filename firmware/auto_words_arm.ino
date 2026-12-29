@@ -67,10 +67,12 @@
  *                              Then park at rest if park != 0, otherwise just
  *                              lift Z and wait for the next word.
  *   [0x08][x][z][y]    MOVE   move to these angles and stay there (app Go to)
- *   [0x0C][ease][step][settle][hover][zStep][zEase] CONFIG ease 0..100 % for
- *                              X/Y, rest/jog ms per degree for X/Y, Z settle
+ *   [0x0C][ease][step][settle][hover][zStep][zEase][zLift] CONFIG ease 0..100 %
+ *                              for X/Y, rest/jog ms per degree for X/Y, Z settle
  *                              in 10 ms units, hover timeout s, rest/jog ms
- *                              per degree for Z, Z ease 0..100 %
+ *                              per degree for Z, Z ease 0..100 %, Z pen-up lift
+ *                              in degrees (how far the stylus rises between
+ *                              words / before travel; 180 = all the way to rest)
  *   [0x09][servo][deg] SET_MIN set the hard lower limit (deg) for one servo
  *   [0x0A][servo][deg] SET_MAX set the hard upper limit (deg) for one servo
  *   Servo index order on the wire: 0=X, 1=Z, 2=Y
@@ -217,6 +219,10 @@ unsigned long hoverTimeoutMs = 3000;
 uint16_t zSettleMs = 100;   // let servos arrive around a tap/lift
 uint8_t easePercent = 100;   // X/Y: 0 = constant speed, 100 = full S-curve
 uint8_t zEasePercent = 100;  // Z: same blend, tuned separately
+// Pen-up lift: how far Z rises off the tap height between words and before
+// travel, toward the rest pose. 180 = rise all the way to the rest height
+// (pre-v0.13.0 behavior); smaller values skip the full-range Z crawl.
+uint8_t zHoverDeg = 180;
 uint8_t cellPoses[CELL_COUNT][SERVO_COUNT];  // one 3-angle pose per cell
 uint8_t restPose[SERVO_COUNT];
 uint8_t servoMin[SERVO_COUNT];
@@ -444,9 +450,21 @@ void moveZ(uint8_t z) {
   discardIncoming();
 }
 
-// Lift to the rest pose's Z (pen up), travel, then lower onto the target.
+// Pen-up target for a tap height: lift from the tap toward the rest pose's Z
+// by at most zHoverDeg, never past the rest height. The board is flat, so any
+// Z at least this high clears the tiles everywhere; lifting only this far
+// skips the full-range crawl to the rest Z on every word.
+uint8_t penUpZ(uint8_t tapZ) {
+  int16_t rest = (int16_t)restPose[AXIS_Z];
+  int16_t dirn = rest >= (int16_t)tapZ ? 1 : -1;
+  int16_t lift = (int16_t)zHoverDeg;
+  if (lift > abs(rest - (int16_t)tapZ)) lift = abs(rest - (int16_t)tapZ);
+  return (uint8_t)constrain((int16_t)tapZ + dirn * lift, 0, 180);
+}
+
+// Lift to pen-up height above the target's tap depth, travel, then drop.
 void hoverAndTap(const uint8_t* pose) {
-  moveZ(restPose[AXIS_Z]);
+  moveZ(penUpZ(pose[AXIS_Z]));
   moveXY(pose);
   moveZ(pose[AXIS_Z]);
 }
@@ -485,7 +503,8 @@ void playWordHuman(const uint8_t* poses, uint8_t count, uint16_t stepMs,
       goToRest();
     }
     else {
-      moveZ(restPose[AXIS_Z]);  // pen up, stay over the board
+      // Pen up to hover height (not the full rest Z crawl), stay over the board.
+      moveZ(penUpZ(poses[(uint16_t)(count - 1) * SERVO_COUNT + AXIS_Z]));
       hoverSince = millis();
     }
   }
@@ -530,7 +549,7 @@ uint8_t expectedPacketLen() {
       return (uint8_t)(2 + SERVO_COUNT);
     case PKT_SET_MIN:
     case PKT_SET_MAX: return 3;
-    case PKT_CONFIG: return 7;
+    case PKT_CONFIG: return 8;
     case PKT_WORD_HUMAN:
       if (bufLen < 2) return 0;
       // opcode + 4-byte header (L, stepMs, park, zStepMs) + 3 bytes/pose.
@@ -611,6 +630,7 @@ void handleByte(uint8_t b) {
       hoverTimeoutMs = (unsigned long)max(buf[4], (uint8_t)1) * 1000UL;
       zMoveStepMs = clampMoveStepMs(buf[5]);
       zEasePercent = min(buf[6], (uint8_t)100);
+      zHoverDeg = min(buf[7], (uint8_t)180);
       break;
     case PKT_GOTO: goToCell(buf[1]); notifyDone(); break;
     case PKT_MOVE: {

@@ -144,10 +144,14 @@ App -> gantry:
   clamps 5..200; a zStepMs of 0 keeps Z matched to X/Y). Each move eases on a cosine-blend ramp
   whose strength is set through CONFIG. `park` = 1 parks at rest when the word ends; 0 lifts the
   stylus and hovers for the next word. A word in flight keeps its own rates.
-- `[0x0C][easePct][stepMs][zSettle][hoverS][zStepMs][zEasePct]` — motion tuning for moves made
-  outside word play (rest, jog, Go to): X/Y and Z easing 0..100% (0 = constant speed, 100 =
-  full S-curve), X/Y and Z ms per degree, Z settle pause in 10 ms units, idle hover timeout in
-  seconds. Not persisted on the arm; the app re-sends it before each word.
+- `[0x0C][easePct][stepMs][zSettle][hoverS][zStepMs][zEasePct][zLiftDeg]` — motion tuning for
+  moves made outside word play (rest, jog, Go to): X/Y and Z easing 0..100% (0 = constant speed,
+  100 = full S-curve), X/Y and Z ms per degree, Z settle pause in 10 ms units, idle hover timeout
+  in seconds, and the Z pen-up lift in degrees (how far the stylus rises off the tap height
+  between words and before travel; 180 = all the way to the rest height). The pen-up cap keeps
+  short-hop taps from crawling the whole tap-to-rest Z span on every word. Not persisted on the
+  arm; the app re-sends it before each word. **CONFIG is 8 bytes as of v0.13.0 — reflash the
+  firmware; an older sketch parses 7 of the 8 bytes and drops the last one.**
 - `[0x02]` — rest pose
 - `[0x03][servo][delta]` — jog one axis (int8 degrees), clamped to that axis's limits
 - `[0x04]` — read current pose (responds with POSE)

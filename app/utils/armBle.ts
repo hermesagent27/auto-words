@@ -23,10 +23,11 @@
  *   [0x07]             LIST   request all 16 saved poses plus the rest spot (slot 16),
  *                             then per-axis limits and current rest-lock state
  *   [0x08][x][z][y]    MOVE   move to these angles and stay there
- *   [0x0C][ease][step][settle][hover][zStep][zEase] CONFIG motion tuning:
+ *   [0x0C][ease][step][settle][hover][zStep][zEase][zLift] CONFIG motion tuning:
  *                                          X/Y ease %, X/Y rest+jog ms per degree,
  *                                          Z settle in 10 ms units, hover timeout s,
- *                                          Z rest+jog ms per degree, Z ease %
+ *                                          Z rest+jog ms per degree, Z ease %,
+ *                                          Z pen-up lift degrees (180 = to rest)
  *                                          (not persisted on the arm)
  *   [0x09][servo][deg] SET_MIN set the hard lower limit (deg) for one servo
  *   [0x0A][servo][deg] SET_MAX set the hard upper limit (deg) for one servo
@@ -287,6 +288,7 @@ export function createArmBle(callbacks: ArmBleCallbacks = {}) {
       hoverTimeoutS: number,
       zStepMs: number,
       zEasePercent: number,
+      zHoverDeg: number,
     ) =>
       write([
         PACKET.CONFIG,
@@ -296,6 +298,7 @@ export function createArmBle(callbacks: ArmBleCallbacks = {}) {
         hoverTimeoutS,
         zStepMs,
         zEasePercent,
+        Math.max(0, Math.min(180, Math.round(zHoverDeg))),
       ]),
     jog: (servo: number, delta: number, quiet = false) => write([PACKET.JOG, servo, delta & 0xFF], quiet),
     readPose: (quiet = false) => write([PACKET.POSE], quiet),

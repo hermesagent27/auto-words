@@ -70,6 +70,7 @@ const TUNING = [
   { group: "Arm motion", key: "fastStepMs", label: "Speed 100% (ms/°)", desc: "Delay per degree with Arm speed at 100%. Lower is faster.", def: 10, min: 5, max: 200, step: 1, firmware: "5–200 ms/°" },
   { group: "Arm motion", key: "parkStepMs", label: "Rest/jog speed (ms/°)", desc: "Delay per degree for X/Y while resting, jogging and Go to. Higher is slower.", def: 20, min: 5, max: 200, step: 1, firmware: "5–200 ms/°" },
   { group: "Arm motion", key: "zParkStepMs", label: "Z rest/jog speed (ms/°)", desc: "Delay per degree for the stylus (Z) axis while resting, jogging and Go to. Higher is slower.", def: 20, min: 5, max: 200, step: 1, firmware: "5–200 ms/°" },
+  { group: "Arm motion", key: "zHoverDeg", label: "Pen-up lift (°)", desc: "How far the stylus lifts between words and before travel. Smaller is faster; must still clear the tiles.", def: 180, min: 10, max: 180, step: 5, firmware: "10–180 °" },
   { group: "Arm motion", key: "zSettleMs", label: "Z settle (ms)", desc: "Pause before and after the stylus moves up or down.", def: 100, min: 0, max: 2550, step: 10, firmware: "0–2550 ms" },
   { group: "Arm motion", key: "hoverS", label: "Idle auto-park (s)", desc: "How long the arm waits over the board for a next word before resting.", def: 3, min: 1, max: 60, step: 1, firmware: "1–255 s" },
   { group: "Words", key: "wordsPerSet", label: "Words per set", desc: "Most words played from one board.", def: 4, min: 1, max: 10, step: 1 },
@@ -702,9 +703,16 @@ function estimateWordTimeoutMs(item: Extract<ArmQueueItem, { kind: "word" }>): n
     [0, 1, 2].map(s => clampServoDeg(item.poses[i * SERVO_COUNT + s] ?? rest[s]!)));
   const first = path[0]!;
   const last = path.at(-1)!;
+  // Firmware lifts Z only zHoverDeg above the tap between words and before
+  // travel (v0.13.0), not all the way to the rest Z.
+  const penUpZ = (tapZ: number): number => {
+    const restZ = rest[1]!;
+    const dirn = restZ >= tapZ ? 1 : -1;
+    return clampServoDeg(tapZ + dirn * Math.min(tune.zHoverDeg, Math.abs(restZ - tapZ)));
+  };
   // Hover over the first cell, tap, draw, lift, return to rest. X/Y and Z run
   // at independent rates, so each stop costs the slower of its two groups.
-  const stops = [rest, [first[0]!, rest[1]!, first[2]!], ...path, [last[0]!, rest[1]!, last[2]!], rest];
+  const stops = [rest, [first[0]!, penUpZ(first[1]!), first[2]!], ...path, [last[0]!, penUpZ(last[1]!), last[2]!], rest];
   let totalMs = 0;
   for (let i = 1; i < stops.length; i++) {
     const prev = stops[i - 1]!;
@@ -1013,7 +1021,7 @@ function sendArmConfig() {
   const hoverS = twoHanded.value
     ? Math.min(255, Math.max(tune.hoverS, tune.manualTurnS * manualSlots.value.length + 5))
     : tune.hoverS;
-  return arm.send.config(tune.easePct, tune.parkStepMs, tune.zSettleMs, hoverS, tune.zParkStepMs, tune.zEasePct);
+  return arm.send.config(tune.easePct, tune.parkStepMs, tune.zSettleMs, hoverS, tune.zParkStepMs, tune.zEasePct, tune.zHoverDeg);
 }
 
 function applyTune(key: TuneKey, raw: string) {
