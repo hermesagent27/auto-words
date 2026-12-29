@@ -27,11 +27,11 @@
       "zoomMax": 4,
       "zoomEaseMs": 260
     },
-    "twoHanded": false,
+    "twoHanded": true,
     "manualSlots": [
       2,
       4
     ]
   },
-  "updatedAt": "2026-12-29T00:00:49.614Z"
+  "updatedAt": "2026-12-29T00:01:50.037Z"
 }
