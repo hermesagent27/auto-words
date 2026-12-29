@@ -5,11 +5,12 @@
     "zSpeedPercent": 100,
     "tune": {
       "easePct": 100,
-      "zEasePct": 100,
+      "zEasePct": 0,
       "slowStepMs": 60,
       "fastStepMs": 5,
       "parkStepMs": 20,
       "zParkStepMs": 5,
+      "zHoverDeg": 180,
       "zSettleMs": 100,
       "hoverS": 3,
       "wordsPerSet": 3,
@@ -33,5 +34,5 @@
       4
     ]
   },
-  "updatedAt": "2026-12-29T00:01:51.359Z"
+  "updatedAt": "2026-12-29T19:47:27.931Z"
 }
