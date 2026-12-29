@@ -15,7 +15,7 @@
       "wordsPerSet": 3,
       "topCombos": 1,
       "manualTurnS": 4,
-      "rescanMs": 0,
+      "rescanMs": 500,
       "refreshMs": 2500,
       "scanMs": 1000,
       "jogDelayMs": 350,
@@ -33,5 +33,5 @@
       4
     ]
   },
-  "updatedAt": "2026-12-29T00:00:38.308Z"
+  "updatedAt": "2026-12-29T00:00:49.614Z"
 }
