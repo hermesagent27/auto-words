@@ -599,43 +599,67 @@ async function saveCellPose() {
   }
 }
 
-// Bulk Z: the board is flat, so apply one Z change to every saved cell.
-// X/Y and the rest pose are never touched.
-const bulkZ = ref<number | null>(null);
-const bulkZBusy = ref(false);
+// Bulk axis edit: shift or set one axis on every saved cell pose. X and Y
+// also shift the matching per-side approach degrees, because the approach
+// value REPLACES the pose's axis value at play time when set. Cells with
+// overrides would otherwise ignore the shift, and a Set all would leave the
+// old override in charge. Blank overrides stay blank and Z, having no
+// approach override, only touches poses. The rest slot is never touched.
+const BULK_AXES = [
+  { key: "x", label: "X", servoIdx: 0, sides: ["left", "right"] },
+  { key: "y", label: "Y", servoIdx: 2, sides: ["top", "bottom"] },
+  { key: "z", label: "Z", servoIdx: 1, sides: [] },
+] as const;
+type BulkAxis = typeof BULK_AXES[number];
+const bulkStep = ref(10);
+const bulkDeg = reactive<Record<BulkAxis["key"], number | null>>({ x: null, y: null, z: null });
+const bulkBusy = ref(false);
 
-async function applyZToAllCells(nextZ: (z: number) => number) {
-  if (!armConnected.value || armRestLocked.value || armSending || bulkZBusy.value)
+async function applyAxisToAllCells(axis: BulkAxis, next: (deg: number) => number) {
+  if (!armConnected.value || armRestLocked.value || armSending || bulkBusy.value)
     return;
-  bulkZBusy.value = true;
+  if (axis.sides.length && !approachLoaded.value)
+    return;
+  bulkBusy.value = true;
   armError.value = null;
   try {
     for (let cell = 0; cell < CELL_COUNT; cell++) {
       const pose = cellTapPose(cell);
       if (!pose)
         continue;
-      pose[1] = clampServoDeg(nextZ(pose[1]!));
+      pose[axis.servoIdx] = clampServoDeg(next(pose[axis.servoIdx]!));
       persistedPoses[cell] = pose;
       await arm.send.savePose(cell, pose);
       armReportedPoses[cell] = pose;
       calibSavedPoses.value = { ...calibSavedPoses.value, [cell]: pose };
       await new Promise(resolve => setTimeout(resolve, 100));
     }
+    let approachTouched = false;
+    for (const side of axis.sides) {
+      for (const tile of approachDeg.value) {
+        if (tile[side] === null)
+          continue;
+        tile[side] = clampServoDeg(next(tile[side]));
+        approachTouched = true;
+      }
+    }
+    if (approachTouched)
+      scheduleApproachSave();
   }
   catch (error: unknown) {
     armError.value = error instanceof Error ? error.message : String(error);
   }
   finally {
-    bulkZBusy.value = false;
+    bulkBusy.value = false;
     schedulePosesSync();
   }
 }
 
-function setAllZ() {
-  const z = bulkZ.value;
-  if (typeof z !== "number")
+function setAllOnAxis(axis: BulkAxis) {
+  const deg = bulkDeg[axis.key];
+  if (typeof deg !== "number")
     return;
-  void applyZToAllCells(() => z);
+  void applyAxisToAllCells(axis, () => deg);
 }
 
 /**
@@ -726,7 +750,7 @@ function estimateWordTimeoutMs(item: Extract<ArmQueueItem, { kind: "word" }>): n
 }
 
 function sendWordsToArm() {
-  if (!armConnected.value || !frozen.value || !selectedWords.value.length || armSending || bulkZBusy.value)
+  if (!armConnected.value || !frozen.value || !selectedWords.value.length || armSending || bulkBusy.value)
     return;
   if (armRestLocked.value) {
     armError.value = "Rest lock is ON (red button on the arm). Press it again to re-enable commands.";
@@ -2258,39 +2282,57 @@ const calibrateLabel = computed(() =>
                 >
               </span>
             </div>
-            <div class="flex flex-wrap items-center gap-2">
-              <span class="text-xs">Z, all cells</span>
-              <button
-                class="btn btn-xs"
-                :disabled="!armConnected || armRestLocked || armSending || bulkZBusy"
-                @click="applyZToAllCells(z => z - jogSize)"
+            <div class="space-y-1">
+              <p class="text-xs text-base-content/70">
+                Bulk edit all cell poses.
+                Step
+                <input
+                  v-model.number="bulkStep"
+                  type="number"
+                  class="input input-xs w-12 mx-1"
+                  min="1"
+                  max="90"
+                  aria-label="Bulk shift step in degrees"
+                >°
+              </p>
+              <div
+                v-for="axis in BULK_AXES"
+                :key="axis.key"
+                class="flex flex-wrap items-center gap-2"
               >
-                −{{ jogSize }}°
-              </button>
-              <button
-                class="btn btn-xs"
-                :disabled="!armConnected || armRestLocked || armSending || bulkZBusy"
-                @click="applyZToAllCells(z => z + jogSize)"
-              >
-                +{{ jogSize }}°
-              </button>
-              <input
-                v-model.number="bulkZ"
-                type="number"
-                class="input input-xs w-14"
-                min="0"
-                max="180"
-                placeholder="Z"
-                aria-label="Z angle for all cells"
-              >
-              <button
-                class="btn btn-xs"
-                :disabled="!armConnected || armRestLocked || armSending || bulkZBusy || typeof bulkZ !== 'number'"
-                @click="setAllZ"
-              >
-                Set all
-              </button>
-              <span v-if="bulkZBusy" class="loading loading-spinner loading-xs" />
+                <span class="text-xs w-16 shrink-0">{{ axis.label }}, all cells</span>
+                <button
+                  class="btn btn-xs"
+                  :disabled="!armConnected || armRestLocked || armSending || bulkBusy || (axis.sides.length > 0 && !approachLoaded)"
+                  @click="applyAxisToAllCells(axis, deg => deg - bulkStep)"
+                >
+                  −{{ bulkStep }}°
+                </button>
+                <button
+                  class="btn btn-xs"
+                  :disabled="!armConnected || armRestLocked || armSending || bulkBusy || (axis.sides.length > 0 && !approachLoaded)"
+                  @click="applyAxisToAllCells(axis, deg => deg + bulkStep)"
+                >
+                  +{{ bulkStep }}°
+                </button>
+                <input
+                  v-model.number="bulkDeg[axis.key]"
+                  type="number"
+                  class="input input-xs w-14"
+                  min="0"
+                  max="180"
+                  :placeholder="axis.label"
+                  :aria-label="`${axis.label} angle for all cells`"
+                >
+                <button
+                  class="btn btn-xs"
+                  :disabled="!armConnected || armRestLocked || armSending || bulkBusy || (axis.sides.length > 0 && !approachLoaded) || typeof bulkDeg[axis.key] !== 'number'"
+                  @click="setAllOnAxis(axis)"
+                >
+                  Set all
+                </button>
+                <span v-if="bulkBusy" class="loading loading-spinner loading-xs" />
+              </div>
             </div>
             <div class="flex flex-wrap gap-2">
               <button
