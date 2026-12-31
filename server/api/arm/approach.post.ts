@@ -57,32 +57,45 @@ export default defineEventHandler(async (event) => {
 
   const api = `https://api.github.com/repos/${config.githubRepo}/contents/${APPROACH_PATH}`;
 
-  let sha: string | undefined;
-  try {
-    const remote = await $fetch<GithubFile>(api, { headers: headers(config.githubToken) });
-    sha = remote.sha;
-  }
-  catch (e: unknown) {
-    const err = e as { statusCode?: number };
-    if (err?.statusCode !== 404)
-      throw createError({ statusCode: 502, statusMessage: await githubError(e, "GitHub read failed") });
-  }
-
   const payload = JSON.stringify({ approach, updatedAt: new Date().toISOString() }, null, 2);
-  try {
-    await $fetch(api, {
-      method: "PUT",
-      headers: headers(config.githubToken),
-      body: {
-        message: "Update arm approach degrees",
-        content: Buffer.from(payload, "utf-8").toString("base64"),
-        ...(sha ? { sha } : {}),
-      },
-    });
-  }
-  catch (e: unknown) {
-    throw createError({ statusCode: 502, statusMessage: await githubError(e, "GitHub commit failed") });
-  }
+  const content = Buffer.from(payload, "utf-8").toString("base64");
+  const reqHeaders = headers(config.githubToken);
 
-  return { saved: true, persisted: "github", count: Object.keys(approach).length };
+  // The poses and approach syncs can hit this branch at the same time (bulk
+  // axis edits schedule both). When the branch head moves between our sha read
+  // and the PUT, GitHub answers 409 Conflict — re-read the sha and retry once
+  // before surfacing a 502.
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let sha: string | undefined;
+    try {
+      const remote = await $fetch<GithubFile>(api, { headers: reqHeaders });
+      sha = remote.sha;
+    }
+    catch (e: unknown) {
+      const err = e as { statusCode?: number };
+      if (err?.statusCode !== 404)
+        throw createError({ statusCode: 502, statusMessage: await githubError(e, "GitHub read failed") });
+    }
+
+    try {
+      await $fetch(api, {
+        method: "PUT",
+        headers: reqHeaders,
+        body: {
+          message: "Update arm approach degrees",
+          content,
+          ...(sha ? { sha } : {}),
+        },
+      });
+      return { saved: true, persisted: "github", count: Object.keys(approach).length };
+    }
+    catch (e: unknown) {
+      lastError = e;
+      const err = e as { statusCode?: number };
+      if (err?.statusCode !== 409)
+        break;
+    }
+  }
+  throw createError({ statusCode: 502, statusMessage: await githubError(lastError, "GitHub commit failed") });
 });
