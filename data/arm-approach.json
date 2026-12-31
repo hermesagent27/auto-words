@@ -1,101 +1,101 @@
 {
   "approach": {
     "0": {
-      "left": 145,
-      "right": 155,
+      "left": 125,
+      "right": 135,
       "top": 120,
       "bottom": 130
     },
     "1": {
-      "left": 120,
-      "right": 130,
+      "left": 100,
+      "right": 110,
       "top": 125,
       "bottom": 120
     },
     "2": {
-      "left": 95,
-      "right": 105,
+      "left": 75,
+      "right": 85,
       "top": 125,
       "bottom": 125
     },
     "3": {
-      "left": 70,
-      "right": 80,
+      "left": 50,
+      "right": 60,
       "top": 125,
       "bottom": 130
     },
     "4": {
-      "left": 145,
-      "right": 155,
+      "left": 125,
+      "right": 135,
       "top": 85,
       "bottom": 100
     },
     "5": {
-      "left": 120,
-      "right": 130,
+      "left": 100,
+      "right": 110,
       "top": 85,
       "bottom": 100
     },
     "6": {
-      "left": 95,
-      "right": 105,
+      "left": 75,
+      "right": 85,
       "top": 85,
       "bottom": 100
     },
     "7": {
-      "left": 70,
-      "right": 80,
+      "left": 50,
+      "right": 60,
       "top": 85,
       "bottom": 100
     },
     "8": {
-      "left": 145,
-      "right": 155,
+      "left": 125,
+      "right": 135,
       "top": 55,
       "bottom": 70
     },
     "9": {
-      "left": 120,
-      "right": 130,
+      "left": 100,
+      "right": 110,
       "top": 60,
       "bottom": 70
     },
     "10": {
-      "left": 95,
-      "right": 105,
+      "left": 75,
+      "right": 85,
       "top": 60,
       "bottom": 65
     },
     "11": {
-      "left": 70,
-      "right": 80,
+      "left": 50,
+      "right": 60,
       "top": 60,
       "bottom": 65
     },
     "12": {
-      "left": 145,
-      "right": 155,
+      "left": 125,
+      "right": 135,
       "top": 30,
       "bottom": 35
     },
     "13": {
-      "left": 120,
-      "right": 130,
+      "left": 100,
+      "right": 110,
       "top": 30,
       "bottom": 35
     },
     "14": {
-      "left": 95,
-      "right": 105,
+      "left": 75,
+      "right": 85,
       "top": 30,
       "bottom": 30
     },
     "15": {
-      "left": 70,
-      "right": 80,
+      "left": 50,
+      "right": 60,
       "top": 30,
       "bottom": 35
     }
   },
-  "updatedAt": "2026-12-26T23:01:13.200Z"
+  "updatedAt": "2026-12-31T01:34:50.482Z"
 }
